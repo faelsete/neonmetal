@@ -6,6 +6,7 @@ pub const metal_kernels = @import("metal_kernels.zig");
 pub const expert_cache = @import("expert_cache.zig");
 pub const metal_weights = @import("metal_weights.zig");
 pub const session = @import("session.zig");
+pub const mflash_kv = @import("mflash_kv.zig");
 pub const kv_disk_cache = @import("kv_disk_cache.zig");
 
 pub const Qwen4Config = config.Qwen4Config;

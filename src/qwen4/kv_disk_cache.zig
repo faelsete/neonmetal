@@ -5,6 +5,7 @@ const metal = @import("../metal/mod.zig");
 const config_mod = @import("config.zig");
 const rfrt_io = @import("rfrt_io.zig");
 const session_mod = @import("session.zig");
+const mflash_kv_mod = @import("mflash_kv.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Buffer = metal.Buffer;
@@ -424,35 +425,78 @@ const StagingBlitWriter = struct {
         }
     }
 
+    fn streamMFlashField(
+        file: *Io.File,
+        io: Io,
+        file_offset: *u64,
+        mf: *mflash_kv_mod.MFlashKvStore,
+        layer_idx: usize,
+        field: mflash_kv_mod.FieldKind,
+        n_kv: usize,
+        seq_len: u32,
+        row_bytes: usize,
+        scratch: []u8,
+    ) !void {
+        const max_toks: usize = @max(@as(usize, 1), scratch.len / @max(@as(usize, 1), row_bytes));
+        for (0..n_kv) |h| {
+            var cur: usize = 0;
+            while (cur < seq_len) {
+                const end = @min(@as(usize, seq_len), cur + max_toks);
+                const nbytes = (end - cur) * row_bytes;
+                try mf.readLogicalFieldRange(layer_idx, field, h, cur, end, scratch[0..nbytes]);
+                try rfrt_io.writeExactAt(file, io, file_offset.*, scratch[0..nbytes]);
+                file_offset.* += nbytes;
+                cur = end;
+            }
+        }
+    }
+
     fn writeQsaLayer(
         self: *StagingBlitWriter,
         cfg: *const Qwen4Config,
         qs: *const QsaLayerState,
         seq_len: u32,
+        mf_opt: ?*mflash_kv_mod.MFlashKvStore,
+        mf_layer_idx: usize,
+        mflash_scratch: []u8,
     ) !void {
         const elem_bytes = kvPrecisionBytes(qs.kv_precision);
         const seq_u64: u64 = seq_len;
-        const row_bytes: u64 = seq_u64 * @as(u64, cfg.head_dim) * elem_bytes;
-        const head_stride: u64 = @as(u64, qs.padded_seq) * @as(u64, cfg.head_dim) * elem_bytes;
         const n_kv = cfg.num_key_value_heads;
 
-        for (0..n_kv) |h| {
-            try self.writePrivateSpan(&qs.k_cache, @as(u64, h) * head_stride, row_bytes);
-        }
-        for (0..n_kv) |h| {
-            try self.writePrivateSpan(&qs.v_cache, @as(u64, h) * head_stride, row_bytes);
-        }
-        if (qs.kv_precision == .i8) {
-            const n_groups: u64 = @intCast((cfg.head_dim + 63) / 64);
-            const sc_bytes: u64 = seq_u64 * n_groups * @sizeOf(f16);
-            const sc_stride: u64 = @as(u64, qs.padded_seq) * n_groups * @sizeOf(f16);
-            const ks = &(qs.k_scales orelse return error.ShapeMismatch);
-            const vs = &(qs.v_scales orelse return error.ShapeMismatch);
+        if (mf_opt) |mf| {
+            try self.flush();
+            const kv_row_bytes: usize = cfg.head_dim * @as(usize, @intCast(elem_bytes));
+            try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .k_cache, n_kv, seq_len, kv_row_bytes, mflash_scratch);
+            try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .v_cache, n_kv, seq_len, kv_row_bytes, mflash_scratch);
+            if (qs.kv_precision == .i8) {
+                const n_groups: usize = (cfg.head_dim + 63) / 64;
+                const sc_row_bytes: usize = n_groups * @sizeOf(f16);
+                try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .k_scales, n_kv, seq_len, sc_row_bytes, mflash_scratch);
+                try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .v_scales, n_kv, seq_len, sc_row_bytes, mflash_scratch);
+            }
+        } else {
+            const row_bytes: u64 = seq_u64 * @as(u64, cfg.head_dim) * elem_bytes;
+            const head_stride: u64 = @as(u64, qs.padded_seq) * @as(u64, cfg.head_dim) * elem_bytes;
+
             for (0..n_kv) |h| {
-                try self.writePrivateSpan(ks, @as(u64, h) * sc_stride, sc_bytes);
+                try self.writePrivateSpan(&qs.k_cache, @as(u64, h) * head_stride, row_bytes);
             }
             for (0..n_kv) |h| {
-                try self.writePrivateSpan(vs, @as(u64, h) * sc_stride, sc_bytes);
+                try self.writePrivateSpan(&qs.v_cache, @as(u64, h) * head_stride, row_bytes);
+            }
+            if (qs.kv_precision == .i8) {
+                const n_groups: u64 = @intCast((cfg.head_dim + 63) / 64);
+                const sc_bytes: u64 = seq_u64 * n_groups * @sizeOf(f16);
+                const sc_stride: u64 = @as(u64, qs.padded_seq) * n_groups * @sizeOf(f16);
+                const ks = &(qs.k_scales orelse return error.ShapeMismatch);
+                const vs = &(qs.v_scales orelse return error.ShapeMismatch);
+                for (0..n_kv) |h| {
+                    try self.writePrivateSpan(ks, @as(u64, h) * sc_stride, sc_bytes);
+                }
+                for (0..n_kv) |h| {
+                    try self.writePrivateSpan(vs, @as(u64, h) * sc_stride, sc_bytes);
+                }
             }
         }
         const used_blks = seq_u64 / @as(u64, cfg.indexer_compress_ratio);
@@ -553,17 +597,71 @@ const StagingBlitReader = struct {
         }
     }
 
+    fn streamMFlashField(
+        file: *Io.File,
+        io: Io,
+        file_offset: *u64,
+        mf: *mflash_kv_mod.MFlashKvStore,
+        layer_idx: usize,
+        field: mflash_kv_mod.FieldKind,
+        n_kv: usize,
+        seq_len: u32,
+        row_bytes: usize,
+        scratch: []u8,
+    ) !void {
+        const max_toks: usize = @max(@as(usize, 1), scratch.len / @max(@as(usize, 1), row_bytes));
+        for (0..n_kv) |h| {
+            var cur: usize = 0;
+            while (cur < seq_len) {
+                const end = @min(@as(usize, seq_len), cur + max_toks);
+                const nbytes = (end - cur) * row_bytes;
+                try rfrt_io.readExactAt(file, io, file_offset.*, scratch[0..nbytes]);
+                file_offset.* += nbytes;
+                try mf.writeLoadedFieldRange(layer_idx, field, h, cur, end, scratch[0..nbytes]);
+                cur = end;
+            }
+        }
+    }
+
     fn readQsaLayer(
         self: *StagingBlitReader,
         cfg: *const Qwen4Config,
         qs: *QsaLayerState,
         seq_len: u32,
+        mf_opt: ?*mflash_kv_mod.MFlashKvStore,
+        mf_layer_idx: usize,
+        mflash_scratch: []u8,
     ) !void {
         const elem_bytes = kvPrecisionBytes(qs.kv_precision);
         const seq_u64: u64 = seq_len;
+        const n_kv = cfg.num_key_value_heads;
+        const used_blks = seq_u64 / @as(u64, cfg.indexer_compress_ratio);
+        const blk_bytes: u64 = if (used_blks > 0) used_blks * @as(u64, cfg.indexer_head_dim) * @sizeOf(f16) else 0;
+        const tail_buf = qs.curTail();
+
+        if (mf_opt) |mf| {
+            std.debug.assert(self.used == self.valid and self.rem_section_bytes == 0);
+            mf.prepareDiskLoadLayerPlan(mf_layer_idx, seq_len);
+            const kv_row_bytes: usize = cfg.head_dim * @as(usize, @intCast(elem_bytes));
+            try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .k_cache, n_kv, seq_len, kv_row_bytes, mflash_scratch);
+            try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .v_cache, n_kv, seq_len, kv_row_bytes, mflash_scratch);
+            if (qs.kv_precision == .i8) {
+                const n_groups: usize = (cfg.head_dim + 63) / 64;
+                const sc_row_bytes: usize = n_groups * @sizeOf(f16);
+                try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .k_scales, n_kv, seq_len, sc_row_bytes, mflash_scratch);
+                try streamMFlashField(self.file, self.io, self.file_offset, mf, mf_layer_idx, .v_scales, n_kv, seq_len, sc_row_bytes, mflash_scratch);
+            }
+            self.beginSection(blk_bytes + tail_buf.logical_bytes);
+            if (blk_bytes > 0) {
+                try self.readToPrivateSpan(&qs.idx_block_k, 0, blk_bytes);
+            }
+            try self.readToPrivateSpan(tail_buf, 0, tail_buf.logical_bytes);
+            try self.flush();
+            return;
+        }
+
         const row_bytes: u64 = seq_u64 * @as(u64, cfg.head_dim) * elem_bytes;
         const head_stride: u64 = @as(u64, qs.padded_seq) * @as(u64, cfg.head_dim) * elem_bytes;
-        const n_kv = cfg.num_key_value_heads;
 
         for (0..n_kv) |h| {
             try self.readToPrivateSpan(&qs.k_cache, @as(u64, h) * head_stride, row_bytes);
@@ -584,12 +682,9 @@ const StagingBlitReader = struct {
                 try self.readToPrivateSpan(vs, @as(u64, h) * sc_stride, sc_bytes);
             }
         }
-        const used_blks = seq_u64 / @as(u64, cfg.indexer_compress_ratio);
-        if (used_blks > 0) {
-            const blk_bytes = used_blks * @as(u64, cfg.indexer_head_dim) * @sizeOf(f16);
+        if (blk_bytes > 0) {
             try self.readToPrivateSpan(&qs.idx_block_k, 0, blk_bytes);
         }
-        const tail_buf = qs.curTail();
         try self.readToPrivateSpan(tail_buf, 0, tail_buf.logical_bytes);
     }
 };
@@ -754,12 +849,24 @@ pub fn save(
     const max_private_bytes = @max(qsa_total_bytes, mtp_total_bytes);
 
     if (max_private_bytes > 0) {
+        const elem_bytes: usize = @intCast(kvPrecisionBytes(kv_prec));
+        const need_mflash_scratch = (session.mflash_kv != null or (save_mtp and session.mtp_mflash_kv != null));
+        const max_tok_chunk: usize = @max(@as(usize, 16), @min(@as(usize, @max(seq_len, mtp_pos_u32)), 16384));
+        const mflash_scratch: []u8 = if (need_mflash_scratch)
+            try allocator.alloc(u8, max_tok_chunk * cfg.head_dim * elem_bytes)
+        else
+            &.{};
+        defer if (mflash_scratch.len > 0) allocator.free(mflash_scratch);
+
         var writer = try StagingBlitWriter.init(session.device, &tmp_file, io, &file_offset, max_private_bytes);
         defer writer.deinit();
 
+        const main_mf: ?*mflash_kv_mod.MFlashKvStore = if (session.mflash_kv) |*mf| mf else null;
+        var qsa_i: usize = 0;
         for (session.layer_states) |*st| {
             if (st.* == .full_attention) {
-                try writer.writeQsaLayer(cfg, &st.full_attention, seq_len);
+                try writer.writeQsaLayer(cfg, &st.full_attention, seq_len, main_mf, qsa_i, mflash_scratch);
+                qsa_i += 1;
             }
         }
         try writer.flush();
@@ -788,7 +895,8 @@ pub fn save(
         if (save_mtp) {
             const last_h = session.activeLastHyper();
             try writer.writePrivateSpan(last_h, 0, last_h.logical_bytes);
-            try writer.writeQsaLayer(cfg, &session.mtp_qsa_state.?, mtp_pos_u32);
+            const mtp_mf: ?*mflash_kv_mod.MFlashKvStore = if (session.mtp_mflash_kv) |*mf| mf else null;
+            try writer.writeQsaLayer(cfg, &session.mtp_qsa_state.?, mtp_pos_u32, mtp_mf, 0, mflash_scratch);
             try writer.flush();
         }
     } else {
@@ -950,7 +1058,6 @@ pub fn load(
     session: *Qwen4MetalSession,
     opts: LoadOptions,
 ) !LoadResult {
-    _ = allocator;
     var file = try Io.Dir.cwd().openFile(io, file_path, .{ .mode = .read_only });
     defer file.close(io);
     setNoCache(file);
@@ -998,13 +1105,25 @@ pub fn load(
     const max_private_bytes = @max(qsa_total_bytes, mtp_total_bytes);
 
     if (max_private_bytes > 0) {
+        const elem_bytes: usize = @intCast(kvPrecisionBytes(hdr.kv_quant));
+        const need_mflash_scratch = (session.mflash_kv != null or (hdr.hasMtpState() and session.mtp_mflash_kv != null));
+        const max_tok_chunk: usize = @max(@as(usize, 16), @min(needed_seq, 16384));
+        const mflash_scratch: []u8 = if (need_mflash_scratch)
+            try allocator.alloc(u8, max_tok_chunk * cfg.head_dim * elem_bytes)
+        else
+            &.{};
+        defer if (mflash_scratch.len > 0) allocator.free(mflash_scratch);
+
         var reader = try StagingBlitReader.init(session.device, &file, io, &file_offset, max_private_bytes);
         defer reader.deinit();
 
-        reader.beginSection(qsa_total_bytes);
+        const main_mf: ?*mflash_kv_mod.MFlashKvStore = if (session.mflash_kv) |*mf| mf else null;
+        if (main_mf == null) reader.beginSection(qsa_total_bytes);
+        var qsa_i: usize = 0;
         for (session.layer_states) |*st_layer| {
             if (st_layer.* == .full_attention) {
-                try reader.readQsaLayer(cfg, &st_layer.full_attention, hdr.seq_len);
+                try reader.readQsaLayer(cfg, &st_layer.full_attention, hdr.seq_len, main_mf, qsa_i, mflash_scratch);
+                qsa_i += 1;
             }
         }
         try reader.flush();
@@ -1030,11 +1149,19 @@ pub fn load(
         }
 
         if (hdr.hasMtpState()) {
-            reader.beginSection(mtp_total_bytes);
             const last_h = &session.last_pre_mixer_hyper.?;
-            try reader.readToPrivateSpan(last_h, 0, last_h.logical_bytes);
-            try reader.readQsaLayer(cfg, &session.mtp_qsa_state.?, hdr.mtp_pos);
-            try reader.flush();
+            const mtp_mf: ?*mflash_kv_mod.MFlashKvStore = if (session.mtp_mflash_kv) |*mf| mf else null;
+            if (mtp_mf == null) {
+                reader.beginSection(mtp_total_bytes);
+                try reader.readToPrivateSpan(last_h, 0, last_h.logical_bytes);
+                try reader.readQsaLayer(cfg, &session.mtp_qsa_state.?, hdr.mtp_pos, null, 0, mflash_scratch);
+                try reader.flush();
+            } else {
+                reader.beginSection(last_h.logical_bytes);
+                try reader.readToPrivateSpan(last_h, 0, last_h.logical_bytes);
+                try reader.flush();
+                try reader.readQsaLayer(cfg, &session.mtp_qsa_state.?, hdr.mtp_pos, mtp_mf, 0, mflash_scratch);
+            }
         }
     } else {
         for (session.layer_states) |*st_layer| {

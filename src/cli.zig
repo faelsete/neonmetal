@@ -110,6 +110,7 @@ pub const ServeOpts = struct {
     max_context_tokens: usize = 4096,
     max_context_explicit: bool = false,
     initial_kv_cap: ?usize = null,
+    kv_hot_tokens: usize = 0,
     kv_cache_dir: ?[]const u8 = null,
     kv_cache_ttl_days: u32 = serve.q4_backend.DEFAULT_KV_CACHE_TTL_DAYS,
     kv_cache_max_gib: u64 = serve.q4_backend.DEFAULT_KV_CACHE_MAX_GIB,
@@ -286,6 +287,7 @@ pub const GenerateQwen4Opts = struct {
     max_tokens: usize = 64,
     max_context: usize = 32768,
     initial_kv_cap: ?usize = null,
+    kv_hot_tokens: usize = 0,
     kv_cache_dir: ?[]const u8 = null,
     kv_cache_ttl_days: u32 = serve.q4_backend.DEFAULT_KV_CACHE_TTL_DAYS,
     kv_cache_max_gib: u64 = serve.q4_backend.DEFAULT_KV_CACHE_MAX_GIB,
@@ -598,6 +600,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
                 if (val == 0) return error.InvalidArgument;
                 opts.initial_kv_cap = val;
+            } else if (std.mem.eql(u8, flag, "--kv-hot-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.kv_hot_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--kv-cache-dir")) {
                 const dir_path = try nextValue(args, &i);
                 if (dir_path.len == 0) return error.InvalidArgument;
@@ -1159,6 +1164,9 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
                 if (val == 0) return error.InvalidArgument;
                 opts.initial_kv_cap = val;
+            } else if (std.mem.eql(u8, flag, "--kv-hot-tokens")) {
+                const raw = try nextValue(args, &i);
+                opts.kv_hot_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
             } else if (std.mem.eql(u8, flag, "--kv-cache-dir")) {
                 const dir_path = try nextValue(args, &i);
                 if (dir_path.len == 0) return error.InvalidArgument;
@@ -1276,7 +1284,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
         \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp] [--moe-hint4l] [--no-vision]
-        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
+        \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--kv-hot-tokens <N>] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\
         \\Generate options:
         \\  --tokenizer <path>                     Hugging Face BPE tokenizer (required when vocab_size != 259)
@@ -1300,7 +1308,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  --model-id <name> --quant <f32|i8|i8-nax16> --kv-quant <f32|i8>
         \\  --max-concurrency <N> --max-context <N> (default: 4096 dense / 32768 qwen38 & qwen4, up to 262144 qwen38 / 1048576 qwen4)
         \\  --prefill-chunk <tokens> --prefix-cache-entries <N> --keep-lower-encoders --sparse-recall-k <K>
-        \\  --kv-cache-dir <path> --kv-cache-ttl-days <N> (default: 7) --kv-cache-max-gib <N> (default: 50) --kv-cache-min-tokens <N> (default: 4096)
+        \\  --kv-cache-dir <path> --kv-cache-ttl-days <N> (default: 7) --kv-cache-max-gib <N> (default: 50) --kv-cache-min-tokens <N> (default: 4096) --kv-hot-tokens <N> (default: 0)
         \\  --qwen38-mode <photon|vanilla> --draft-mode <none|mtp|suffix|dflash2|cascade> --dflash2-model <dir>
         \\  --prefill-w8a8 / --no-prefill-w8a8 (default ON for qwen38-hybrid-photon) --draft-k <1..7> --verify-checksum
         \\  --api-key <key> | --api-key-env <VAR> | --api-key-file <path> [--api-key-strict]
@@ -3047,6 +3055,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     var engine = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
         .max_context_tokens = effective_max_ctx,
         .initial_kv_cap = opts.initial_kv_cap,
+        .kv_hot_tokens = opts.kv_hot_tokens,
         .kv_cache_dir = opts.kv_cache_dir,
         .kv_cache_ttl_days = opts.kv_cache_ttl_days,
         .kv_cache_max_gib = opts.kv_cache_max_gib,
@@ -3103,7 +3112,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const template_name: []const u8 = if (chat_tmpl != null) "jinja2" else "chatml-fallback";
 
     try out.print(
-        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, vision={}, ple_mmap={}, kv_quant={s}, kv_cache_dir={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
+        "Refract Server listening on http://{s}:{d} (arch=qwen4-moe, model={s}, quant={s}, max_context={d}, prefill_chunk={d}, draft_mode={s}, dflash2={}, vision={}, ple_mmap={}, kv_quant={s}, kv_hot_tokens={d}, kv_cache_dir={s}, load_ms={d:.1}, gpu_mib={d:.1}, weights_mib={d:.1}, chat_template={s}, auth={}, metrics={}, timeout={d}s, device={s})\n",
         .{
             opts.host,
             srv.boundPort(),
@@ -3116,6 +3125,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
             engine.hasVision(),
             engine.hasPle(),
             engine.kvQuantName(),
+            opts.kv_hot_tokens,
             opts.kv_cache_dir orelse "off",
             load_ms,
             driver_mib,
@@ -3460,6 +3470,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
         .initial_kv_cap = opts.initial_kv_cap,
+        .kv_hot_tokens = opts.kv_hot_tokens,
         .max_prefill_chunk = opts.prefill_chunk,
         .max_verify_tokens = max_verify,
         .kv_precision = opts.kv_quant,

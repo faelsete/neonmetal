@@ -561,6 +561,7 @@ pub const Qwen4ServeConfig = struct {
     cpu_embed: bool = false,
     expert_slots: ?usize = null,
     initial_kv_cap: ?usize = null,
+    kv_hot_tokens: usize = 0,
     kv_cache_dir: ?[]const u8 = null,
     kv_cache_ttl_days: u32 = DEFAULT_KV_CACHE_TTL_DAYS,
     kv_cache_max_gib: u64 = DEFAULT_KV_CACHE_MAX_GIB,
@@ -1104,6 +1105,7 @@ pub const Qwen4ServeEngine = struct {
             .{
                 .max_seq = cfg.max_context_tokens,
                 .initial_kv_cap = cfg.initial_kv_cap,
+                .kv_hot_tokens = cfg.kv_hot_tokens,
                 .max_prefill_chunk = cfg.prefill_chunk,
                 .max_verify_tokens = max_verify,
                 .kv_precision = cfg.kv_precision,
@@ -1588,6 +1590,7 @@ pub const Qwen4ServeEngine = struct {
                 &self.weights,
                 .{
                     .max_seq = guest_max_seq,
+                    .kv_hot_tokens = self.config.kv_hot_tokens,
                     .max_prefill_chunk = @min(self.config.prefill_chunk, @as(usize, 1024)),
                     .max_verify_tokens = QWEN4_MAX_VERIFY,
                     .kv_precision = self.config.kv_precision,

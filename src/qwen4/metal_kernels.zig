@@ -342,6 +342,17 @@ const QsaSdpaParams = extern struct {
     num_splits: u32,
     scale: f32,
     _pad: u32 = 0,
+    step_start: u32 = 0,
+    step_end: u32 = std.math.maxInt(u32),
+    resume_mode: u32 = 0,
+    split_start: u32 = 0,
+};
+
+pub const MFlashResumeParams = struct {
+    step_start: usize = 0,
+    step_end: usize = std.math.maxInt(u32),
+    resume_mode: u32 = 0,
+    split_start: usize = 0,
 };
 
 pub const PenEntry = extern struct {
@@ -525,21 +536,39 @@ pub const Qwen4KernelLib = struct {
     qsa_select_topk_multi_stage1: Pipeline,
     qsa_select_topk_multi_stage2: Pipeline,
     qsa_kv_write_i8_g64: Pipeline,
+    qsa_kv_write_i8_g64_mflash: Pipeline,
+    qsa_kv_write_f32_mflash: Pipeline,
     qsa_prep_k_kv_write_i8_g64: Pipeline,
+    qsa_prep_k_kv_write_i8_g64_mflash: Pipeline,
     qsa_build_block_union: Pipeline,
     qsa_sdpa_prefill_gqa_nax_f32: ?Pipeline,
     qsa_sdpa_prefill_gqa_nax_i8: ?Pipeline,
+    qsa_sdpa_prefill_gqa_nax_f32_mflash: ?Pipeline,
+    qsa_sdpa_prefill_gqa_nax_i8_mflash: ?Pipeline,
     qsa_sdpa_prefill_gqa_nax_bq4_f32: ?Pipeline,
     qsa_sdpa_prefill_gqa_nax_bq4_i8: ?Pipeline,
+    qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash: ?Pipeline,
+    qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash: ?Pipeline,
     qsa_sdpa_dense_prefill_gqa_nax_f32: ?Pipeline,
     qsa_sdpa_dense_prefill_gqa_nax_i8: ?Pipeline,
+    qsa_sdpa_dense_prefill_gqa_nax_f32_mflash: ?Pipeline,
+    qsa_sdpa_dense_prefill_gqa_nax_i8_mflash: ?Pipeline,
     qsa_sdpa_splitk_f32: Pipeline,
+    qsa_sdpa_dense_splitk_f32: Pipeline,
     qsa_sdpa_splitk_i8: Pipeline,
     qsa_sdpa_dense_splitk_i8: Pipeline,
+    qsa_sdpa_splitk_f32_mflash: Pipeline,
+    qsa_sdpa_dense_splitk_f32_mflash: Pipeline,
+    qsa_sdpa_splitk_i8_mflash: Pipeline,
+    qsa_sdpa_dense_splitk_i8_mflash: Pipeline,
     qsa_sdpa_splitk_gqa2_i8: Pipeline,
     qsa_sdpa_dense_splitk_gqa2_i8: Pipeline,
+    qsa_sdpa_splitk_gqa2_i8_mflash: Pipeline,
+    qsa_sdpa_dense_splitk_gqa2_i8_mflash: Pipeline,
     qsa_sdpa_splitk_gqa4_i8: Pipeline,
     qsa_sdpa_dense_splitk_gqa4_i8: Pipeline,
+    qsa_sdpa_splitk_gqa4_i8_mflash: Pipeline,
+    qsa_sdpa_dense_splitk_gqa4_i8_mflash: Pipeline,
     qsa_sdpa_splitk_gqa8_i8: Pipeline,
     qsa_sdpa_dense_splitk_gqa8_i8: Pipeline,
     qsa_sdpa_splitk_merge: Pipeline,
@@ -854,8 +883,14 @@ pub const Qwen4KernelLib = struct {
         errdefer qsa_st_m2.deinit();
         var qsa_kv_i8 = try Pipeline.init(device, &library, "qwen4_qsa_kv_write_i8_g64");
         errdefer qsa_kv_i8.deinit();
+        var qsa_kv_i8_mf = try Pipeline.init(device, &library, "qwen4_qsa_kv_write_i8_g64_mflash");
+        errdefer qsa_kv_i8_mf.deinit();
+        var qsa_kv_f32_mf = try Pipeline.init(device, &library, "qwen4_qsa_kv_write_f32_mflash");
+        errdefer qsa_kv_f32_mf.deinit();
         var qsa_pk_kv_i8 = try Pipeline.init(device, &library, "qwen4_qsa_prep_k_kv_write_i8_g64");
         errdefer qsa_pk_kv_i8.deinit();
+        var qsa_pk_kv_i8_mf = try Pipeline.init(device, &library, "qwen4_qsa_prep_k_kv_write_i8_g64_mflash");
+        errdefer qsa_pk_kv_i8_mf.deinit();
         var qsa_union = try Pipeline.init(device, &library, "qwen4_qsa_build_block_union");
         errdefer qsa_union.deinit();
         var qsa_gqa_f32: ?Pipeline = if (supports_nax)
@@ -868,6 +903,16 @@ pub const Qwen4KernelLib = struct {
         else
             null;
         errdefer if (qsa_gqa_i8) |*p| p.deinit();
+        var qsa_gqa_f32_mf: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_f32_mflash") catch null
+        else
+            null;
+        errdefer if (qsa_gqa_f32_mf) |*p| p.deinit();
+        var qsa_gqa_i8_mf: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_i8_mflash") catch null
+        else
+            null;
+        errdefer if (qsa_gqa_i8_mf) |*p| p.deinit();
         var qsa_gqa_bq4_f32: ?Pipeline = if (supports_nax)
             Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_f32") catch null
         else
@@ -878,6 +923,16 @@ pub const Qwen4KernelLib = struct {
         else
             null;
         errdefer if (qsa_gqa_bq4_i8) |*p| p.deinit();
+        var qsa_gqa_bq4_f32_mf: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash") catch null
+        else
+            null;
+        errdefer if (qsa_gqa_bq4_f32_mf) |*p| p.deinit();
+        var qsa_gqa_bq4_i8_mf: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash") catch null
+        else
+            null;
+        errdefer if (qsa_gqa_bq4_i8_mf) |*p| p.deinit();
         var qsa_dense_f32: ?Pipeline = if (supports_nax)
             Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32") catch null
         else
@@ -888,20 +943,48 @@ pub const Qwen4KernelLib = struct {
         else
             null;
         errdefer if (qsa_dense_i8) |*p| p.deinit();
+        var qsa_dense_f32_mf: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32_mflash") catch null
+        else
+            null;
+        errdefer if (qsa_dense_f32_mf) |*p| p.deinit();
+        var qsa_dense_i8_mf: ?Pipeline = if (supports_nax)
+            Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_prefill_gqa_nax_i8_mflash") catch null
+        else
+            null;
+        errdefer if (qsa_dense_i8_mf) |*p| p.deinit();
         var qsa_sf32 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_f32");
         errdefer qsa_sf32.deinit();
+        var qsa_dsf32 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_f32");
+        errdefer qsa_dsf32.deinit();
         var qsa_si8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_i8");
         errdefer qsa_si8.deinit();
         var qsa_dsi8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_i8");
         errdefer qsa_dsi8.deinit();
+        var qsa_sf32_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_f32_mflash");
+        errdefer qsa_sf32_mf.deinit();
+        var qsa_dsf32_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_f32_mflash");
+        errdefer qsa_dsf32_mf.deinit();
+        var qsa_si8_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_i8_mflash");
+        errdefer qsa_si8_mf.deinit();
+        var qsa_dsi8_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_i8_mflash");
+        errdefer qsa_dsi8_mf.deinit();
         var qsa_sg2i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa2_i8");
         errdefer qsa_sg2i8.deinit();
         var qsa_dsg2i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa2_i8");
         errdefer qsa_dsg2i8.deinit();
+        var qsa_sg2i8_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa2_i8_mflash");
+        errdefer qsa_sg2i8_mf.deinit();
+        var qsa_dsg2i8_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa2_i8_mflash");
+        errdefer qsa_dsg2i8_mf.deinit();
         var qsa_sg4i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa4_i8");
         errdefer qsa_sg4i8.deinit();
         var qsa_dsg4i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa4_i8");
         errdefer qsa_dsg4i8.deinit();
+        var qsa_sg4i8_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa4_i8_mflash");
+        errdefer qsa_sg4i8_mf.deinit();
+        var qsa_dsg4i8_mf = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa4_i8_mflash");
+        errdefer qsa_dsg4i8_mf.deinit();
         var qsa_sg8i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_splitk_gqa8_i8");
         errdefer qsa_sg8i8.deinit();
         var qsa_dsg8i8 = try Pipeline.init(device, &library, "qwen4_qsa_sdpa_dense_splitk_gqa8_i8");
@@ -1064,21 +1147,39 @@ pub const Qwen4KernelLib = struct {
             .qsa_select_topk_multi_stage1 = qsa_st_m1,
             .qsa_select_topk_multi_stage2 = qsa_st_m2,
             .qsa_kv_write_i8_g64 = qsa_kv_i8,
+            .qsa_kv_write_i8_g64_mflash = qsa_kv_i8_mf,
+            .qsa_kv_write_f32_mflash = qsa_kv_f32_mf,
             .qsa_prep_k_kv_write_i8_g64 = qsa_pk_kv_i8,
+            .qsa_prep_k_kv_write_i8_g64_mflash = qsa_pk_kv_i8_mf,
             .qsa_build_block_union = qsa_union,
             .qsa_sdpa_prefill_gqa_nax_f32 = qsa_gqa_f32,
             .qsa_sdpa_prefill_gqa_nax_i8 = qsa_gqa_i8,
+            .qsa_sdpa_prefill_gqa_nax_f32_mflash = qsa_gqa_f32_mf,
+            .qsa_sdpa_prefill_gqa_nax_i8_mflash = qsa_gqa_i8_mf,
             .qsa_sdpa_prefill_gqa_nax_bq4_f32 = qsa_gqa_bq4_f32,
             .qsa_sdpa_prefill_gqa_nax_bq4_i8 = qsa_gqa_bq4_i8,
+            .qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash = qsa_gqa_bq4_f32_mf,
+            .qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash = qsa_gqa_bq4_i8_mf,
             .qsa_sdpa_dense_prefill_gqa_nax_f32 = qsa_dense_f32,
             .qsa_sdpa_dense_prefill_gqa_nax_i8 = qsa_dense_i8,
+            .qsa_sdpa_dense_prefill_gqa_nax_f32_mflash = qsa_dense_f32_mf,
+            .qsa_sdpa_dense_prefill_gqa_nax_i8_mflash = qsa_dense_i8_mf,
             .qsa_sdpa_splitk_f32 = qsa_sf32,
+            .qsa_sdpa_dense_splitk_f32 = qsa_dsf32,
             .qsa_sdpa_splitk_i8 = qsa_si8,
             .qsa_sdpa_dense_splitk_i8 = qsa_dsi8,
+            .qsa_sdpa_splitk_f32_mflash = qsa_sf32_mf,
+            .qsa_sdpa_dense_splitk_f32_mflash = qsa_dsf32_mf,
+            .qsa_sdpa_splitk_i8_mflash = qsa_si8_mf,
+            .qsa_sdpa_dense_splitk_i8_mflash = qsa_dsi8_mf,
             .qsa_sdpa_splitk_gqa2_i8 = qsa_sg2i8,
             .qsa_sdpa_dense_splitk_gqa2_i8 = qsa_dsg2i8,
+            .qsa_sdpa_splitk_gqa2_i8_mflash = qsa_sg2i8_mf,
+            .qsa_sdpa_dense_splitk_gqa2_i8_mflash = qsa_dsg2i8_mf,
             .qsa_sdpa_splitk_gqa4_i8 = qsa_sg4i8,
             .qsa_sdpa_dense_splitk_gqa4_i8 = qsa_dsg4i8,
+            .qsa_sdpa_splitk_gqa4_i8_mflash = qsa_sg4i8_mf,
+            .qsa_sdpa_dense_splitk_gqa4_i8_mflash = qsa_dsg4i8_mf,
             .qsa_sdpa_splitk_gqa8_i8 = qsa_sg8i8,
             .qsa_sdpa_dense_splitk_gqa8_i8 = qsa_dsg8i8,
             .qsa_sdpa_splitk_merge = qsa_sm,
@@ -1122,21 +1223,39 @@ pub const Qwen4KernelLib = struct {
         self.qsa_sdpa_splitk_merge.deinit();
         self.qsa_sdpa_dense_splitk_gqa8_i8.deinit();
         self.qsa_sdpa_splitk_gqa8_i8.deinit();
+        self.qsa_sdpa_dense_splitk_gqa4_i8_mflash.deinit();
+        self.qsa_sdpa_splitk_gqa4_i8_mflash.deinit();
         self.qsa_sdpa_dense_splitk_gqa4_i8.deinit();
         self.qsa_sdpa_splitk_gqa4_i8.deinit();
+        self.qsa_sdpa_dense_splitk_gqa2_i8_mflash.deinit();
+        self.qsa_sdpa_splitk_gqa2_i8_mflash.deinit();
         self.qsa_sdpa_dense_splitk_gqa2_i8.deinit();
         self.qsa_sdpa_splitk_gqa2_i8.deinit();
+        self.qsa_sdpa_dense_splitk_i8_mflash.deinit();
+        self.qsa_sdpa_splitk_i8_mflash.deinit();
+        self.qsa_sdpa_dense_splitk_f32_mflash.deinit();
+        self.qsa_sdpa_splitk_f32_mflash.deinit();
         self.qsa_sdpa_dense_splitk_i8.deinit();
         self.qsa_sdpa_splitk_i8.deinit();
+        self.qsa_sdpa_dense_splitk_f32.deinit();
         self.qsa_sdpa_splitk_f32.deinit();
+        if (self.qsa_sdpa_dense_prefill_gqa_nax_i8_mflash) |*p| p.deinit();
+        if (self.qsa_sdpa_dense_prefill_gqa_nax_f32_mflash) |*p| p.deinit();
         if (self.qsa_sdpa_dense_prefill_gqa_nax_i8) |*p| p.deinit();
         if (self.qsa_sdpa_dense_prefill_gqa_nax_f32) |*p| p.deinit();
+        if (self.qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash) |*p| p.deinit();
+        if (self.qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash) |*p| p.deinit();
         if (self.qsa_sdpa_prefill_gqa_nax_bq4_i8) |*p| p.deinit();
         if (self.qsa_sdpa_prefill_gqa_nax_bq4_f32) |*p| p.deinit();
+        if (self.qsa_sdpa_prefill_gqa_nax_i8_mflash) |*p| p.deinit();
+        if (self.qsa_sdpa_prefill_gqa_nax_f32_mflash) |*p| p.deinit();
         if (self.qsa_sdpa_prefill_gqa_nax_i8) |*p| p.deinit();
         if (self.qsa_sdpa_prefill_gqa_nax_f32) |*p| p.deinit();
         self.qsa_build_block_union.deinit();
+        self.qsa_prep_k_kv_write_i8_g64_mflash.deinit();
         self.qsa_prep_k_kv_write_i8_g64.deinit();
+        self.qsa_kv_write_f32_mflash.deinit();
+        self.qsa_kv_write_i8_g64_mflash.deinit();
         self.qsa_kv_write_i8_g64.deinit();
         self.qsa_select_topk_multi_stage2.deinit();
         self.qsa_select_topk_multi_stage1.deinit();
@@ -5650,6 +5769,85 @@ pub const Qwen4KernelLib = struct {
         );
     }
 
+    pub fn encodeQsaKvWriteI8G64MFlash(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        blk_to_slot: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        hot_seq_cap: usize,
+    ) MetalError!void {
+        const n_groups: usize = (head_dim + 63) / 64;
+        const params = QsaKvWriteParams{
+            .seq_len = @intCast(seq_len),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .pos_offset = @intCast(pos_offset),
+            .max_seq = @intCast(hot_seq_cap),
+            .n_groups = @intCast(n_groups),
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_kv_write_i8_g64_mflash,
+            .{ @intCast(n_kv_heads), @intCast(seq_len), 1 },
+            .{ @as(u64, @intCast(n_groups)) * 32, 1, 1 },
+            &.{
+                k_in.binding(0),
+                v_in.binding(1),
+                k_cache.binding(2),
+                v_cache.binding(3),
+                k_scales.binding(4),
+                v_scales.binding(5),
+                blk_to_slot.binding(6),
+            },
+            &.{BytesBinding.fromValue(QsaKvWriteParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeQsaKvWriteF32MFlash(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        blk_to_slot: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos_offset: usize,
+        hot_seq_cap: usize,
+    ) MetalError!void {
+        const params = QsaKvWriteParams{
+            .seq_len = @intCast(seq_len),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .pos_offset = @intCast(pos_offset),
+            .max_seq = @intCast(hot_seq_cap),
+            .n_groups = 1,
+        };
+        try enc.dispatchThreadgroups(
+            &self.qsa_kv_write_f32_mflash,
+            .{ @intCast(n_kv_heads), @intCast(seq_len), 1 },
+            .{ 32, 1, 1 },
+            &.{
+                k_in.binding(0),
+                v_in.binding(1),
+                k_cache.binding(2),
+                v_cache.binding(3),
+                blk_to_slot.binding(4),
+            },
+            &.{BytesBinding.fromValue(QsaKvWriteParams, &params, 5)},
+        );
+    }
+
     pub fn encodeQsaPrepKKvWriteI8G64(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -5703,6 +5901,64 @@ pub const Qwen4KernelLib = struct {
                 pos_slice.binding(7),
             },
             &.{BytesBinding.fromValue(QsaPrepKKvWriteParams, &params, 8)},
+        );
+    }
+
+    pub fn encodeQsaPrepKKvWriteI8G64MFlash(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        k_in: BufferSlice,
+        v_in: BufferSlice,
+        k_norm: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        blk_to_slot: BufferSlice,
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        kv_pos_offset: usize,
+        rope_pos_offset: usize,
+        hot_seq_cap: usize,
+        rope_theta: f32,
+        eps: f32,
+        mrope: MropeSpec,
+    ) MetalError!void {
+        const params = QsaPrepKKvWriteParams{
+            .seq_len = @intCast(seq_len),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .rotary_dim = @intCast(rotary_dim),
+            .kv_pos_offset = @intCast(kv_pos_offset),
+            .rope_pos_offset = @intCast(rope_pos_offset),
+            .max_seq = @intCast(hot_seq_cap),
+            .use_mrope = if (mrope.pos_thw != null) 1 else 0,
+            .mrope_interleaved = if (mrope.interleaved) 1 else 0,
+            .mrope_sec_t = @intCast(mrope.section[0]),
+            .mrope_sec_h = @intCast(mrope.section[1]),
+            .mrope_sec_w = @intCast(mrope.section[2]),
+            .rope_theta = rope_theta,
+            .eps = eps,
+        };
+        const pos_slice = mrope.pos_thw orelse k_in;
+        try enc.dispatchThreadgroups(
+            &self.qsa_prep_k_kv_write_i8_g64_mflash,
+            .{ @intCast(n_kv_heads), @intCast(seq_len), 1 },
+            .{ 128, 1, 1 },
+            &.{
+                k_in.binding(0),
+                v_in.binding(1),
+                k_norm.binding(2),
+                k_cache.binding(3),
+                v_cache.binding(4),
+                k_scales.binding(5),
+                v_scales.binding(6),
+                pos_slice.binding(7),
+                blk_to_slot.binding(8),
+            },
+            &.{BytesBinding.fromValue(QsaPrepKKvWriteParams, &params, 9)},
         );
     }
 
@@ -5761,6 +6017,22 @@ pub const Qwen4KernelLib = struct {
         return if (is_i8) self.qsa_sdpa_prefill_gqa_nax_bq4_i8 != null else self.qsa_sdpa_prefill_gqa_nax_bq4_f32 != null;
     }
 
+    pub fn canUseQsaSdpaPrefillGqaNaxBq4MFlash(
+        self: *const Qwen4KernelLib,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        compress_ratio: usize,
+        max_selected: usize,
+        is_i8: bool,
+    ) bool {
+        const bq = qsaBatchedQFactor(n_heads, n_kv_heads);
+        if (bq < 2 or head_dim == 0 or head_dim > 256) return false;
+        if (compress_ratio == 0 or compress_ratio > 16 or (16 % compress_ratio) != 0) return false;
+        if (bq * max_selected > 2056) return false;
+        return if (is_i8) self.qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash != null else self.qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash != null;
+    }
+
     pub fn canUseQsaSdpaDensePrefillGqaNax(
         self: *const Qwen4KernelLib,
         n_heads: usize,
@@ -5771,6 +6043,18 @@ pub const Qwen4KernelLib = struct {
         const bq = qsaBatchedQFactor(n_heads, n_kv_heads);
         if (bq < 1 or head_dim == 0 or head_dim > 256) return false;
         return if (is_i8) self.qsa_sdpa_dense_prefill_gqa_nax_i8 != null else self.qsa_sdpa_dense_prefill_gqa_nax_f32 != null;
+    }
+
+    pub fn canUseQsaSdpaDensePrefillGqaNaxMFlash(
+        self: *const Qwen4KernelLib,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        is_i8: bool,
+    ) bool {
+        const bq = qsaBatchedQFactor(n_heads, n_kv_heads);
+        if (bq < 1 or head_dim == 0 or head_dim > 256) return false;
+        return if (is_i8) self.qsa_sdpa_dense_prefill_gqa_nax_i8_mflash != null else self.qsa_sdpa_dense_prefill_gqa_nax_f32_mflash != null;
     }
 
     pub fn encodeQsaSdpaPrefillGqaNaxBq4(
@@ -5847,6 +6131,91 @@ pub const Qwen4KernelLib = struct {
         }
     }
 
+    pub fn encodeQsaSdpaPrefillGqaNaxBq4MFlash(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: ?BufferSlice,
+        v_scales: ?BufferSlice,
+        union_blks: BufferSlice,
+        union_counts: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        resume_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        compress_ratio: usize,
+        hot_seq_cap: usize,
+        max_union: usize,
+        bq: usize,
+        grp_count: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = @intCast(compress_ratio),
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = @intCast(max_union),
+            .num_splits = 1,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad = @intCast(bq),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        if (k_scales != null and v_scales != null) {
+            const pipe = &(self.qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(n_kv_heads), @intCast(grp_count), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    k_scales.?.binding(3),
+                    v_scales.?.binding(4),
+                    union_blks.binding(5),
+                    union_counts.binding(6),
+                    out.binding(7),
+                    blk_to_slot.binding(8),
+                    resume_ml.binding(9),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 10)},
+            );
+        } else {
+            const pipe = &(self.qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(n_kv_heads), @intCast(grp_count), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    union_blks.binding(3),
+                    union_counts.binding(4),
+                    out.binding(5),
+                    blk_to_slot.binding(6),
+                    resume_ml.binding(7),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 8)},
+            );
+        }
+    }
+
     pub fn encodeQsaSdpaDensePrefillGqaNax(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -5913,6 +6282,187 @@ pub const Qwen4KernelLib = struct {
         }
     }
 
+    pub fn encodeQsaSdpaDensePrefillGqaNaxMFlash(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: ?BufferSlice,
+        v_scales: ?BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        resume_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        hot_seq_cap: usize,
+        bq: usize,
+        grp_count: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = 1,
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = 0,
+            .num_splits = 1,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            ._pad = @intCast(bq),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        if (k_scales != null and v_scales != null) {
+            const pipe = &(self.qsa_sdpa_dense_prefill_gqa_nax_i8_mflash orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(n_kv_heads), @intCast(grp_count), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    k_scales.?.binding(3),
+                    v_scales.?.binding(4),
+                    out.binding(5),
+                    blk_to_slot.binding(6),
+                    resume_ml.binding(7),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 8)},
+            );
+        } else {
+            const pipe = &(self.qsa_sdpa_dense_prefill_gqa_nax_f32_mflash orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(n_kv_heads), @intCast(grp_count), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    out.binding(3),
+                    blk_to_slot.binding(4),
+                    resume_ml.binding(5),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 6)},
+            );
+        }
+    }
+
+    pub fn encodeQsaSdpaDenseSplitKF32Stage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        max_seq: usize,
+        num_splits: usize,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = 1,
+            .max_seq = @intCast(max_seq),
+            .max_selected = 0,
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+        };
+        const dst_buf = if (num_splits == 1) out else partial_out;
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_dense_splitk_f32,
+            .{ @intCast(n_heads), @intCast(num_splits), @intCast(q_len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                dst_buf.binding(3),
+                partial_ml.binding(4),
+            },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeQsaSdpaDenseSplitKF32MFlashStage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        sg_scratch: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        hot_seq_cap: usize,
+        num_splits: usize,
+        dispatch_splits: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = 1,
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = 0,
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        const dst_buf = if (num_splits == 1) out else partial_out;
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_dense_splitk_f32_mflash,
+            .{ @intCast(n_heads), @intCast(dispatch_splits), @intCast(q_len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                dst_buf.binding(3),
+                partial_ml.binding(4),
+                blk_to_slot.binding(5),
+                sg_scratch.binding(6),
+            },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
+        );
+    }
+
     pub fn encodeQsaSdpaDenseSplitKI8Stage1(
         self: *const Qwen4KernelLib,
         enc: *ComputeEncoder,
@@ -5961,6 +6511,67 @@ pub const Qwen4KernelLib = struct {
                 partial_ml.binding(6),
             },
             &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeQsaSdpaDenseSplitKI8MFlashStage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        sg_scratch: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        hot_seq_cap: usize,
+        num_splits: usize,
+        dispatch_splits: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = 1,
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = 0,
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        const dst_buf = if (num_splits == 1) out else partial_out;
+        try enc.dispatchThreadgroups(
+            &self.qsa_sdpa_dense_splitk_i8_mflash,
+            .{ @intCast(n_heads), @intCast(dispatch_splits), @intCast(q_len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                k_scales.binding(3),
+                v_scales.binding(4),
+                dst_buf.binding(5),
+                partial_ml.binding(6),
+                blk_to_slot.binding(7),
+                sg_scratch.binding(8),
+            },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 9)},
         );
     }
 
@@ -6212,6 +6823,104 @@ pub const Qwen4KernelLib = struct {
         }
     }
 
+    pub fn canUseQsaSdpaPrefillGqaNaxMFlash(
+        self: *const Qwen4KernelLib,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        compress_ratio: usize,
+        is_i8: bool,
+    ) bool {
+        if (n_kv_heads == 0 or (n_heads % n_kv_heads) != 0) return false;
+        const gqa = n_heads / n_kv_heads;
+        if (gqa == 0 or gqa > 16 or head_dim == 0 or head_dim > 256) return false;
+        if (compress_ratio == 0 or compress_ratio > 32 or (32 % compress_ratio) != 0) return false;
+        return if (is_i8) self.qsa_sdpa_prefill_gqa_nax_i8_mflash != null else self.qsa_sdpa_prefill_gqa_nax_f32_mflash != null;
+    }
+
+    pub fn encodeQsaSdpaPrefillGqaNaxMFlash(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: ?BufferSlice,
+        v_scales: ?BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        resume_ml: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        compress_ratio: usize,
+        hot_seq_cap: usize,
+        max_selected: usize,
+        q_cnt_dispatch: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = @intCast(compress_ratio),
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = @intCast(max_selected),
+            .num_splits = 1,
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        if (k_scales != null and v_scales != null) {
+            const pipe = &(self.qsa_sdpa_prefill_gqa_nax_i8_mflash orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(n_kv_heads), @intCast(q_cnt_dispatch), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    k_scales.?.binding(3),
+                    v_scales.?.binding(4),
+                    sel_blocks.binding(5),
+                    num_selected.binding(6),
+                    out.binding(7),
+                    blk_to_slot.binding(8),
+                    resume_ml.binding(9),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 10)},
+            );
+        } else {
+            const pipe = &(self.qsa_sdpa_prefill_gqa_nax_f32_mflash orelse return error.Metal4Unavailable);
+            try enc.dispatchThreadgroups(
+                pipe,
+                .{ @intCast(n_kv_heads), @intCast(q_cnt_dispatch), 1 },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    sel_blocks.binding(3),
+                    num_selected.binding(4),
+                    out.binding(5),
+                    blk_to_slot.binding(6),
+                    resume_ml.binding(7),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 8)},
+            );
+        }
+    }
+
     pub fn canUseQsaSdpaSplitKGqa2I8(
         n_heads: usize,
         n_kv_heads: usize,
@@ -6282,6 +6991,78 @@ pub const Qwen4KernelLib = struct {
                 partial_ml.binding(8),
             },
             &.{BytesBinding.fromValue(QsaSdpaParams, &params, 9)},
+        );
+    }
+
+    pub fn encodeQsaSdpaSplitKGqaI8MFlashStage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        sg_scratch: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        compress_ratio: usize,
+        hot_seq_cap: usize,
+        max_selected: usize,
+        num_splits: usize,
+        dispatch_splits: usize,
+        orig_q_len: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = @intCast(compress_ratio),
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = @intCast(max_selected),
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        const gqa = n_heads / n_kv_heads;
+        const use_gqa4 = (gqa >= 4) and ((gqa % 4) == 0) and ((n_heads / 4) * num_splits * orig_q_len >= 32);
+        const pipe = if (use_gqa4) &self.qsa_sdpa_splitk_gqa4_i8_mflash else &self.qsa_sdpa_splitk_gqa2_i8_mflash;
+        const gx: u64 = @intCast(if (use_gqa4) n_heads / 4 else n_heads / 2);
+        const dst_buf = if (num_splits == 1) out else partial_out;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ gx, @intCast(dispatch_splits), @intCast(q_len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                k_scales.binding(3),
+                v_scales.binding(4),
+                sel_blocks.binding(5),
+                num_selected.binding(6),
+                dst_buf.binding(7),
+                partial_ml.binding(8),
+                blk_to_slot.binding(9),
+                sg_scratch.binding(10),
+            },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 11)},
         );
     }
 
@@ -6390,6 +7171,72 @@ pub const Qwen4KernelLib = struct {
                 partial_ml.binding(6),
             },
             &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeQsaSdpaDenseSplitKGqaI8MFlashStage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: BufferSlice,
+        v_scales: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        sg_scratch: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        hot_seq_cap: usize,
+        num_splits: usize,
+        dispatch_splits: usize,
+        orig_q_len: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = 1,
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = 0,
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        const gqa = n_heads / n_kv_heads;
+        const use_gqa4 = (gqa >= 4) and ((gqa % 4) == 0) and ((n_heads / 4) * num_splits * orig_q_len >= 32);
+        const pipe = if (use_gqa4) &self.qsa_sdpa_dense_splitk_gqa4_i8_mflash else &self.qsa_sdpa_dense_splitk_gqa2_i8_mflash;
+        const gx: u64 = @intCast(if (use_gqa4) n_heads / 4 else n_heads / 2);
+        const dst_buf = if (num_splits == 1) out else partial_out;
+        try enc.dispatchThreadgroups(
+            pipe,
+            .{ gx, @intCast(dispatch_splits), @intCast(q_len) },
+            .{ 128, 1, 1 },
+            &.{
+                q.binding(0),
+                k_cache.binding(1),
+                v_cache.binding(2),
+                k_scales.binding(3),
+                v_scales.binding(4),
+                dst_buf.binding(5),
+                partial_ml.binding(6),
+                blk_to_slot.binding(7),
+                sg_scratch.binding(8),
+            },
+            &.{BytesBinding.fromValue(QsaSdpaParams, &params, 9)},
         );
     }
 
@@ -6510,6 +7357,93 @@ pub const Qwen4KernelLib = struct {
                     partial_ml.binding(6),
                 },
                 &.{BytesBinding.fromValue(QsaSdpaParams, &params, 7)},
+            );
+        }
+    }
+
+    pub fn encodeQsaSdpaSplitKMFlashStage1(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        q: BufferSlice,
+        k_cache: BufferSlice,
+        v_cache: BufferSlice,
+        k_scales: ?BufferSlice,
+        v_scales: ?BufferSlice,
+        sel_blocks: BufferSlice,
+        num_selected: BufferSlice,
+        partial_out: BufferSlice,
+        partial_ml: BufferSlice,
+        out: BufferSlice,
+        blk_to_slot: BufferSlice,
+        sg_scratch: BufferSlice,
+        q_len: usize,
+        kv_len: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        q_pos_offset: usize,
+        compress_ratio: usize,
+        hot_seq_cap: usize,
+        max_selected: usize,
+        num_splits: usize,
+        dispatch_splits: usize,
+        resume_params: MFlashResumeParams,
+    ) MetalError!void {
+        const params = QsaSdpaParams{
+            .q_len = @intCast(q_len),
+            .kv_len = @intCast(kv_len),
+            .n_heads = @intCast(n_heads),
+            .n_kv_heads = @intCast(n_kv_heads),
+            .head_dim = @intCast(head_dim),
+            .q_pos_offset = @intCast(q_pos_offset),
+            .compress_ratio = @intCast(compress_ratio),
+            .max_seq = @intCast(hot_seq_cap),
+            .max_selected = @intCast(max_selected),
+            .num_splits = @intCast(num_splits),
+            .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))),
+            .step_start = @intCast(resume_params.step_start),
+            .step_end = @intCast(resume_params.step_end),
+            .resume_mode = resume_params.resume_mode,
+            .split_start = @intCast(resume_params.split_start),
+        };
+        const dst_buf = if (num_splits == 1) out else partial_out;
+        if (k_scales != null and v_scales != null) {
+            try enc.dispatchThreadgroups(
+                &self.qsa_sdpa_splitk_i8_mflash,
+                .{ @intCast(n_heads), @intCast(dispatch_splits), @intCast(q_len) },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    k_scales.?.binding(3),
+                    v_scales.?.binding(4),
+                    sel_blocks.binding(5),
+                    num_selected.binding(6),
+                    dst_buf.binding(7),
+                    partial_ml.binding(8),
+                    blk_to_slot.binding(9),
+                    sg_scratch.binding(10),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 11)},
+            );
+        } else {
+            try enc.dispatchThreadgroups(
+                &self.qsa_sdpa_splitk_f32_mflash,
+                .{ @intCast(n_heads), @intCast(dispatch_splits), @intCast(q_len) },
+                .{ 128, 1, 1 },
+                &.{
+                    q.binding(0),
+                    k_cache.binding(1),
+                    v_cache.binding(2),
+                    sel_blocks.binding(3),
+                    num_selected.binding(4),
+                    dst_buf.binding(5),
+                    partial_ml.binding(6),
+                    blk_to_slot.binding(7),
+                    sg_scratch.binding(8),
+                },
+                &.{BytesBinding.fromValue(QsaSdpaParams, &params, 9)},
             );
         }
     }

@@ -12427,17 +12427,29 @@ struct QsaKvWriteParams {
 // Group-64 Symmetric INT8 KV Cache Writer (isolates RoPE [0..63] from NoPE [64..255]!).
 // Stores `k_scales/v_scales [n_kv_heads, max_seq, n_groups]` in FP16 (`half4` load for head_dim=256!).
 // Grid: (n_kv_heads, seq_len, 1), TG: (n_groups * 32, 1, 1) — 0 TG memory, 0 barriers!
-kernel void qwen4_qsa_kv_write_i8_g64(
-    device const float* k_in     [[buffer(0)]], // [seq_len, n_kv_heads, head_dim]
-    device const float* v_in     [[buffer(1)]], // [seq_len, n_kv_heads, head_dim]
-    device char* k_cache         [[buffer(2)]], // [n_kv_heads, max_seq, head_dim]
-    device char* v_cache         [[buffer(3)]], // [n_kv_heads, max_seq, head_dim]
-    device half* k_scales        [[buffer(4)]], // [n_kv_heads, max_seq, n_groups]
-    device half* v_scales        [[buffer(5)]], // [n_kv_heads, max_seq, n_groups]
-    constant QsaKvWriteParams& p [[buffer(6)]],
-    uint2 tg_id                  [[threadgroup_position_in_grid]],
-    uint simd_lane               [[thread_index_in_simdgroup]],
-    uint simd_id                 [[simdgroup_index_in_threadgroup]])
+static inline ulong q4_mflash_tok_idx(
+    ulong head_tok_base,
+    uint tp,
+    device const uint* blk_to_slot)
+{
+    const uint slot = blk_to_slot[tp >> 4];
+    const uint phys = (slot << 4) | (tp & 15u);
+    return head_tok_base + (ulong)phys;
+}
+
+template <int USE_MFLASH>
+static inline void qwen4_qsa_kv_write_i8_g64_impl(
+    device const float* k_in,
+    device const float* v_in,
+    device char* k_cache,
+    device char* v_cache,
+    device half* k_scales,
+    device half* v_scales,
+    device const uint* blk_to_slot,
+    constant QsaKvWriteParams& p,
+    uint2 tg_id,
+    uint simd_lane,
+    uint simd_id)
 {
     const uint h = tg_id.x;
     const uint m = tg_id.y;
@@ -12447,7 +12459,10 @@ kernel void qwen4_qsa_kv_write_i8_g64(
     const uint d0 = g * 64u + simd_lane * 2u;
     const uint d1 = d0 + 1u;
     const ulong src_base = ((ulong)m * (ulong)p.n_kv_heads + (ulong)h) * (ulong)p.head_dim;
-    const ulong tok_idx = (ulong)h * (ulong)p.max_seq + (ulong)(p.pos_offset + m);
+    const uint log_tp = p.pos_offset + m;
+    const ulong tok_idx = (USE_MFLASH != 0)
+        ? q4_mflash_tok_idx((ulong)h * (ulong)p.max_seq, log_tp, blk_to_slot)
+        : ((ulong)h * (ulong)p.max_seq + (ulong)log_tp);
     const ulong dst_base = tok_idx * (ulong)p.head_dim;
 
     const float k0 = (d0 < p.head_dim) ? k_in[src_base + d0] : 0.0f;
@@ -12480,6 +12495,61 @@ kernel void qwen4_qsa_kv_write_i8_g64(
     }
 }
 
+kernel void qwen4_qsa_kv_write_i8_g64(
+    device const float* k_in     [[buffer(0)]], // [seq_len, n_kv_heads, head_dim]
+    device const float* v_in     [[buffer(1)]], // [seq_len, n_kv_heads, head_dim]
+    device char* k_cache         [[buffer(2)]], // [n_kv_heads, max_seq, head_dim]
+    device char* v_cache         [[buffer(3)]], // [n_kv_heads, max_seq, head_dim]
+    device half* k_scales        [[buffer(4)]], // [n_kv_heads, max_seq, n_groups]
+    device half* v_scales        [[buffer(5)]], // [n_kv_heads, max_seq, n_groups]
+    constant QsaKvWriteParams& p [[buffer(6)]],
+    uint2 tg_id                  [[threadgroup_position_in_grid]],
+    uint simd_lane               [[thread_index_in_simdgroup]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]])
+{
+    qwen4_qsa_kv_write_i8_g64_impl<0>(
+        k_in, v_in, k_cache, v_cache, k_scales, v_scales, nullptr, p, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_kv_write_i8_g64_mflash(
+    device const float* k_in      [[buffer(0)]],
+    device const float* v_in      [[buffer(1)]],
+    device char* k_cache          [[buffer(2)]],
+    device char* v_cache          [[buffer(3)]],
+    device half* k_scales         [[buffer(4)]],
+    device half* v_scales         [[buffer(5)]],
+    device const uint* blk_to_slot [[buffer(6)]],
+    constant QsaKvWriteParams& p  [[buffer(7)]],
+    uint2 tg_id                   [[threadgroup_position_in_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]])
+{
+    qwen4_qsa_kv_write_i8_g64_impl<1>(
+        k_in, v_in, k_cache, v_cache, k_scales, v_scales, blk_to_slot, p, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_kv_write_f32_mflash(
+    device const float* k_in      [[buffer(0)]],
+    device const float* v_in      [[buffer(1)]],
+    device float* k_cache         [[buffer(2)]],
+    device float* v_cache         [[buffer(3)]],
+    device const uint* blk_to_slot [[buffer(4)]],
+    constant QsaKvWriteParams& p  [[buffer(5)]],
+    uint2 tg_id                   [[threadgroup_position_in_grid]],
+    uint simd_lane                [[thread_index_in_simdgroup]])
+{
+    const uint h = tg_id.x;
+    const uint m = tg_id.y;
+    if (h >= p.n_kv_heads || m >= p.seq_len) return;
+    const ulong src_base = ((ulong)m * (ulong)p.n_kv_heads + (ulong)h) * (ulong)p.head_dim;
+    const ulong tok_idx = q4_mflash_tok_idx((ulong)h * (ulong)p.max_seq, p.pos_offset + m, blk_to_slot);
+    const ulong dst_base = tok_idx * (ulong)p.head_dim;
+    for (uint d = simd_lane; d < p.head_dim; d += 32u) {
+        k_cache[dst_base + d] = k_in[src_base + d];
+        v_cache[dst_base + d] = v_in[src_base + d];
+    }
+}
+
 struct QsaPrepKKvWriteParams {
     uint seq_len;
     uint n_kv_heads;
@@ -12502,26 +12572,32 @@ struct QsaPrepKKvWriteParams {
 // Fused K-RMSNorm + 3D Interleaved M-RoPE + Group-64 Symmetric INT8 KV Cache Write (hd == 256, rotary_dim == 64)!
 // Runs concurrently with PrepQ and IndexerPrep: kills 10 dispatches/tok + 10 global barriers on 3 of 4 decode tokens!
 // Grid: (n_kv_heads, seq_len, 1), TG: (128, 1, 1) -> 4 SGs = 4 groups of 64 (SG 0 = RoPE [0..63], SGs 1..3 = NoPE).
-kernel void qwen4_qsa_prep_k_kv_write_i8_g64(
-    device const float* k_in        [[buffer(0)]],
-    device const float* v_in        [[buffer(1)]],
-    device const ushort* k_norm     [[buffer(2)]],
-    device char* k_cache            [[buffer(3)]],
-    device char* v_cache            [[buffer(4)]],
-    device half* k_scales           [[buffer(5)]],
-    device half* v_scales           [[buffer(6)]],
-    device const uint* pos_thw      [[buffer(7)]],
-    constant QsaPrepKKvWriteParams& p [[buffer(8)]],
-    uint2 tg_id                     [[threadgroup_position_in_grid]],
-    uint simd_lane                  [[thread_index_in_simdgroup]],
-    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+template <int USE_MFLASH>
+static inline void qwen4_qsa_prep_k_kv_write_i8_g64_impl(
+    device const float* k_in,
+    device const float* v_in,
+    device const ushort* k_norm,
+    device char* k_cache,
+    device char* v_cache,
+    device half* k_scales,
+    device half* v_scales,
+    device const uint* pos_thw,
+    device const uint* blk_to_slot,
+    constant QsaPrepKKvWriteParams& p,
+    threadgroup float* tg_sq,
+    uint2 tg_id,
+    uint simd_lane,
+    uint simd_id)
 {
     const uint h = tg_id.x;
     const uint m = tg_id.y;
     if (h >= p.n_kv_heads || m >= p.seq_len) return;
 
     const ulong src_base = ((ulong)m * (ulong)p.n_kv_heads + (ulong)h) * 256ul;
-    const ulong tok_idx = (ulong)h * (ulong)p.max_seq + (ulong)(p.kv_pos_offset + m);
+    const uint log_tp = p.kv_pos_offset + m;
+    const ulong tok_idx = (USE_MFLASH != 0)
+        ? q4_mflash_tok_idx((ulong)h * (ulong)p.max_seq, log_tp, blk_to_slot)
+        : ((ulong)h * (ulong)p.max_seq + (ulong)log_tp);
     const ulong dst_base = tok_idx * 256ul;
 
     // SG 0 owns RoPE pairs (simd_lane, 32 + simd_lane); SGs 1..3 own NoPE (g*64 + lane*2, +1)
@@ -12533,7 +12609,6 @@ kernel void qwen4_qsa_prep_k_kv_write_i8_g64(
     const float rv0 = v_in[src_base + d0];
     const float rv1 = v_in[src_base + d1];
 
-    threadgroup float tg_sq[4];
     const float sg_sq = simd_sum(rk0 * rk0 + rk1 * rk1);
     if (simd_lane == 0u) tg_sq[simd_id] = sg_sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -12580,6 +12655,45 @@ kernel void qwen4_qsa_prep_k_kv_write_i8_g64(
     }
 }
 
+kernel void qwen4_qsa_prep_k_kv_write_i8_g64(
+    device const float* k_in        [[buffer(0)]],
+    device const float* v_in        [[buffer(1)]],
+    device const ushort* k_norm     [[buffer(2)]],
+    device char* k_cache            [[buffer(3)]],
+    device char* v_cache            [[buffer(4)]],
+    device half* k_scales           [[buffer(5)]],
+    device half* v_scales           [[buffer(6)]],
+    device const uint* pos_thw      [[buffer(7)]],
+    constant QsaPrepKKvWriteParams& p [[buffer(8)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]],
+    uint simd_lane                  [[thread_index_in_simdgroup]],
+    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float tg_sq[4];
+    qwen4_qsa_prep_k_kv_write_i8_g64_impl<0>(
+        k_in, v_in, k_norm, k_cache, v_cache, k_scales, v_scales, pos_thw, nullptr, p, tg_sq, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_prep_k_kv_write_i8_g64_mflash(
+    device const float* k_in        [[buffer(0)]],
+    device const float* v_in        [[buffer(1)]],
+    device const ushort* k_norm     [[buffer(2)]],
+    device char* k_cache            [[buffer(3)]],
+    device char* v_cache            [[buffer(4)]],
+    device half* k_scales           [[buffer(5)]],
+    device half* v_scales           [[buffer(6)]],
+    device const uint* pos_thw      [[buffer(7)]],
+    device const uint* blk_to_slot  [[buffer(8)]],
+    constant QsaPrepKKvWriteParams& p [[buffer(9)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]],
+    uint simd_lane                  [[thread_index_in_simdgroup]],
+    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float tg_sq[4];
+    qwen4_qsa_prep_k_kv_write_i8_g64_impl<1>(
+        k_in, v_in, k_norm, k_cache, v_cache, k_scales, v_scales, pos_thw, blk_to_slot, p, tg_sq, tg_id, simd_lane, simd_id);
+}
+
 struct QsaUnionParams {
     uint q_len;
     uint max_selected;
@@ -12605,13 +12719,10 @@ kernel void qwen4_qsa_build_block_union(
     const uint q_cnt = min(p.bq, p.q_len - q_base);
 
     threadgroup atomic_uint ht[4096];
-    threadgroup atomic_uint out_cnt;
+    threadgroup uint sg_cnts[4];
 
     for (uint i = tid; i < 4096u; i += 128u) {
         atomic_store_explicit(&ht[i], 0xFFFFFFFFu, memory_order_relaxed);
-    }
-    if (tid == 0u) {
-        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -12646,24 +12757,58 @@ kernel void qwen4_qsa_build_block_union(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device uint* dst = union_blks + (ulong)grp * (ulong)p.max_union;
+    uint running_base = 0u;
     for (uint base = 0u; base < 4096u; base += 128u) {
         const uint val = atomic_load_explicit(&ht[base + tid], memory_order_relaxed);
         const bool occ = (val != 0xFFFFFFFFu);
         const uint off = simd_prefix_exclusive_sum(occ ? 1u : 0u);
         const uint sg_cnt = simd_sum(occ ? 1u : 0u);
-        uint sg_base = 0u;
-        if (simd_lane == 0u && sg_cnt > 0u) {
-            sg_base = atomic_fetch_add_explicit(&out_cnt, sg_cnt, memory_order_relaxed);
-        }
-        sg_base = simd_broadcast(sg_base, 0u);
+        const uint sg_id = tid >> 5;
+        if (simd_lane == 0u) sg_cnts[sg_id] = sg_cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (occ) {
-            const uint dst_i = sg_base + off;
+            uint sg_off = 0u;
+            for (uint s = 0u; s < sg_id; ++s) sg_off += sg_cnts[s];
+            const uint dst_i = running_base + sg_off + off;
             if (dst_i < p.max_union) dst[dst_i] = val;
         }
+        running_base += sg_cnts[0] + sg_cnts[1] + sg_cnts[2] + sg_cnts[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint cnt = min(running_base, p.max_union);
+    if (cnt > 1u) {
+        uint p2 = 1u;
+        while (p2 < cnt && p2 < 4096u) p2 <<= 1;
+        for (uint i = tid; i < p2; i += 128u) {
+            atomic_store_explicit(&ht[i], (i < cnt) ? dst[i] : 0xFFFFFFFFu, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 2u; k <= p2; k <<= 1) {
+            for (uint j = k >> 1; j > 0u; j >>= 1) {
+                for (uint i = tid; i < p2; i += 128u) {
+                    const uint ixj = i ^ j;
+                    if (ixj > i) {
+                        const uint a = atomic_load_explicit(&ht[i], memory_order_relaxed);
+                        const uint b = atomic_load_explicit(&ht[ixj], memory_order_relaxed);
+                        const uint ka = (a == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (a & 0x0FFFFFFFu);
+                        const uint kb = (b == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (b & 0x0FFFFFFFu);
+                        const bool asc = ((i & k) == 0u);
+                        if ((asc && ka > kb) || (!asc && ka < kb)) {
+                            atomic_store_explicit(&ht[i], b, memory_order_relaxed);
+                            atomic_store_explicit(&ht[ixj], a, memory_order_relaxed);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint i = tid; i < cnt; i += 128u) {
+            dst[i] = atomic_load_explicit(&ht[i], memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (tid == 0u) {
-        union_counts[grp] = min(atomic_load_explicit(&out_cnt, memory_order_relaxed), p.max_union);
+        union_counts[grp] = cnt;
     }
 }
 
@@ -12680,6 +12825,10 @@ struct QsaSdpaParams {
     uint num_splits;
     float scale;
     uint _pad;
+    uint step_start;
+    uint step_end;
+    uint resume_mode;
+    uint split_start;
 };
 
 struct QsaSplitkShared {
@@ -12711,7 +12860,7 @@ struct QsaGqaNaxShared {
     uint tile_has_valid;
 };
 
-template <int KV_FMT>
+template <int KV_FMT, int USE_MFLASH>
 static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
     device const float* q,
     device const float* k_f32,
@@ -12723,6 +12872,8 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
     device const uint* sel_blocks,
     device const uint* num_selected,
     device float* out,
+    device const uint* blk_to_slot,
+    device float* resume_ml,
     constant QsaSdpaParams& p,
     threadgroup QsaGqaNaxShared& sh,
     uint2 tg_id,
@@ -12730,7 +12881,7 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
     uint simd_id)
 {
     const uint kv_head = tg_id.x;
-    const uint q_idx = tg_id.y;
+    const uint q_idx = tg_id.y + ((USE_MFLASH != 0) ? p.split_start : 0u);
     if (kv_head >= p.n_kv_heads || q_idx >= p.q_len) return;
 
     const uint gqa = p.n_heads / p.n_kv_heads;
@@ -12778,26 +12929,57 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
     auto tP  = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(&sh.sp.p_nax[0][0], dextents<int32_t, 2>(32, 16));
 
     auto cT_o = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
-        if (cT_o.is_valid_element(i)) cT_o[i] = 0.0f;
-    }
-
     float m_i[4];
     float l_i[4];
-    #pragma clang loop unroll(full)
-    for (uint k = 0u; k < 4u; ++k) {
-        m_i[k] = -FLT_MAX;
-        l_i[k] = 0.0f;
+    if (USE_MFLASH != 0 && (p.resume_mode == 2u || p.resume_mode == 3u)) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) {
+                auto idx = cT_o.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint d = (uint)idx[0];
+                if (r < gqa && d < p.head_dim) {
+                    const ulong out_base = ((ulong)q_idx * (ulong)p.n_heads + (ulong)(head_base + r)) * (ulong)p.head_dim;
+                    cT_o[i] = out[out_base + d];
+                } else {
+                    cT_o[i] = 0.0f;
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint r = simd_id + k * 4u;
+            if (r < gqa) {
+                const ulong ml_slot = ((ulong)q_idx * (ulong)p.n_heads + (ulong)(head_base + r)) * 2ul;
+                m_i[k] = resume_ml[ml_slot + 0ul];
+                l_i[k] = resume_ml[ml_slot + 1ul];
+            } else {
+                m_i[k] = -FLT_MAX;
+                l_i[k] = 0.0f;
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) cT_o[i] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            m_i[k] = -FLT_MAX;
+            l_i[k] = 0.0f;
+        }
     }
 
-    for (uint sb_base = 0u; sb_base < n_sel; sb_base += blocks_per_tile) {
+    const uint sb_beg = (USE_MFLASH != 0 && p.resume_mode != 0u) ? p.step_start : 0u;
+    const uint sb_stop = (USE_MFLASH != 0 && p.resume_mode != 0u) ? min(n_sel, p.step_end) : n_sel;
+
+    for (uint sb_base = sb_beg; sb_base < sb_stop; sb_base += blocks_per_tile) {
         if (simd_id == 0u) {
             const uint b_local = simd_lane / r_comp;
             const uint t_local = simd_lane - b_local * r_comp;
             const uint sb = sb_base + b_local;
             uint tp = 0xFFFFFFFFu;
-            if (sb < n_sel) {
+            if (sb < sb_stop) {
                 const uint blk = sel_ptr[sb];
                 const uint cand = blk * r_comp + t_local;
                 if (cand < valid_kv) tp = cand;
@@ -12813,7 +12995,9 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
             const uint tp = sh.tok_pos[tk];
             threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(sh.kv_tile[tk]);
             if (tp != 0xFFFFFFFFu) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
                 if (KV_FMT == 0) {
                     if (p.head_dim == 256u) {
@@ -12895,7 +13079,9 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
             const uint tp = sh.tok_pos[tk];
             threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(sh.kv_tile[tk]);
             if (tp != 0xFFFFFFFFu) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
                 if (KV_FMT == 0) {
                     if (p.head_dim == 256u) {
@@ -12937,6 +13123,33 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (USE_MFLASH != 0 && (p.resume_mode == 1u || p.resume_mode == 2u)) {
+        if (simd_lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint r = simd_id + k * 4u;
+                if (r < gqa) {
+                    const ulong ml_slot = ((ulong)q_idx * (ulong)p.n_heads + (ulong)(head_base + r)) * 2ul;
+                    resume_ml[ml_slot + 0ul] = m_i[k];
+                    resume_ml[ml_slot + 1ul] = l_i[k];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) {
+                auto idx = cT_o.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint d = (uint)idx[0];
+                if (r < gqa && d < p.head_dim) {
+                    const ulong out_base = ((ulong)q_idx * (ulong)p.n_heads + (ulong)(head_base + r)) * (ulong)p.head_dim;
+                    out[out_base + d] = cT_o[i];
+                }
+            }
+        }
+        return;
+    }
+
     if (simd_lane == 0u) {
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 4u; ++k) {
@@ -12973,9 +13186,9 @@ kernel void qwen4_qsa_sdpa_prefill_gqa_nax_f32(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaGqaNaxShared sh;
-    qwen4_qsa_sdpa_prefill_gqa_nax_impl<0>(
+    qwen4_qsa_sdpa_prefill_gqa_nax_impl<0, 0>(
         q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
-        sel_blocks, num_sel, out, p, sh, tg_id, simd_lane, simd_id);
+        sel_blocks, num_sel, out, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
 }
 
 kernel void qwen4_qsa_sdpa_prefill_gqa_nax_i8(
@@ -12993,9 +13206,51 @@ kernel void qwen4_qsa_sdpa_prefill_gqa_nax_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaGqaNaxShared sh;
-    qwen4_qsa_sdpa_prefill_gqa_nax_impl<1>(
+    qwen4_qsa_sdpa_prefill_gqa_nax_impl<1, 0>(
         q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
-        sel_blocks, num_sel, out, p, sh, tg_id, simd_lane, simd_id);
+        sel_blocks, num_sel, out, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_prefill_gqa_nax_f32_mflash(
+    device const float* q          [[buffer(0)]],
+    device const float* k_cache    [[buffer(1)]],
+    device const float* v_cache    [[buffer(2)]],
+    device const uint* sel_blocks  [[buffer(3)]],
+    device const uint* num_sel     [[buffer(4)]],
+    device float* out              [[buffer(5)]],
+    device const uint* blk_to_slot [[buffer(6)]],
+    device float* resume_ml        [[buffer(7)]],
+    constant QsaSdpaParams& p      [[buffer(8)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaGqaNaxShared sh;
+    qwen4_qsa_sdpa_prefill_gqa_nax_impl<0, 1>(
+        q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
+        sel_blocks, num_sel, out, blk_to_slot, resume_ml, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_prefill_gqa_nax_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device const uint* sel_blocks  [[buffer(5)]],
+    device const uint* num_sel     [[buffer(6)]],
+    device float* out              [[buffer(7)]],
+    device const uint* blk_to_slot [[buffer(8)]],
+    device float* resume_ml        [[buffer(9)]],
+    constant QsaSdpaParams& p      [[buffer(10)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaGqaNaxShared sh;
+    qwen4_qsa_sdpa_prefill_gqa_nax_impl<1, 1>(
+        q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
+        sel_blocks, num_sel, out, blk_to_slot, resume_ml, p, sh, tg_id, simd_lane, simd_id);
 }
 
 // Apple M5+ Batched-Q (`BQ = 2..4`, 32 Q-rows = 100% NAX M=32 tile!) Block-Union & Dense GQA NAX SDPA!
@@ -13016,7 +13271,7 @@ struct QsaGqaNaxBq4Shared {
     atomic_uint tile_needs_rescale;
 };
 
-template <int KV_FMT, int IS_SPARSE>
+template <int KV_FMT, int IS_SPARSE, int USE_MFLASH>
 static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
     device const float* q,
     device const float* k_f32,
@@ -13028,6 +13283,8 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
     device const uint* union_blks,
     device const uint* union_counts,
     device float* out,
+    device const uint* blk_to_slot,
+    device float* resume_ml,
     constant QsaSdpaParams& p,
     threadgroup QsaGqaNaxBq4Shared& sh,
     uint2 tg_id,
@@ -13035,7 +13292,7 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
     uint simd_id)
 {
     const uint kv_head = tg_id.x;
-    const uint grp = tg_id.y;
+    const uint grp = tg_id.y + ((USE_MFLASH != 0) ? p.split_start : 0u);
     const uint gqa = p.n_heads / p.n_kv_heads;
     const uint bq = p._pad; // 2 or 4 (bq * gqa <= 32)
     const uint q_base = grp * bq;
@@ -13097,11 +13354,6 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
     auto tP  = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(&sh.p_nax[0][0], dextents<int32_t, 2>(16, 32));
 
     auto cT_o = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
-        if (cT_o.is_valid_element(i)) cT_o[i] = 0.0f;
-    }
-
     // 8 half-warps (simd_id*2 + hw) each own 4 rows: r = hw_id + k * 8 (k = 0..3)
     const uint hw = simd_lane >> 4;
     const uint col = simd_lane & 15u;
@@ -13109,18 +13361,57 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
 
     float m_i[4];
     float l_i[4];
-    #pragma clang loop unroll(full)
-    for (uint k = 0u; k < 4u; ++k) {
-        m_i[k] = -FLT_MAX;
-        l_i[k] = 0.0f;
+    if (USE_MFLASH != 0 && (p.resume_mode == 2u || p.resume_mode == 3u)) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) {
+                auto idx = cT_o.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint d = (uint)idx[0];
+                if (r < active_rows && d < p.head_dim) {
+                    const uint ql = r / gqa;
+                    const uint hr = r - ql * gqa;
+                    const ulong out_base = ((ulong)(q_base + ql) * (ulong)p.n_heads + (ulong)(head_base + hr)) * (ulong)p.head_dim;
+                    cT_o[i] = out[out_base + d];
+                } else {
+                    cT_o[i] = 0.0f;
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint r = hw_id + k * 8u;
+            if (r < active_rows) {
+                const uint ql = r / gqa;
+                const uint hr = r - ql * gqa;
+                const ulong ml_slot = ((ulong)(q_base + ql) * (ulong)p.n_heads + (ulong)(head_base + hr)) * 2ul;
+                m_i[k] = resume_ml[ml_slot + 0ul];
+                l_i[k] = resume_ml[ml_slot + 1ul];
+            } else {
+                m_i[k] = -FLT_MAX;
+                l_i[k] = 0.0f;
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) cT_o[i] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 4u; ++k) {
+            m_i[k] = -FLT_MAX;
+            l_i[k] = 0.0f;
+        }
     }
 
     const uint r_comp = p.compress_ratio;
     const uint blocks_per_tile = (IS_SPARSE != 0) ? (16u / r_comp) : 16u;
     const uint loop_end = (IS_SPARSE != 0) ? union_counts[grp] : max_valid_kv;
     device const uint* u_ptr = (IS_SPARSE != 0) ? (union_blks + (ulong)grp * (ulong)p.max_selected) : nullptr;
+    const uint step_beg = (USE_MFLASH != 0 && p.resume_mode != 0u) ? p.step_start : 0u;
+    const uint step_stop = (USE_MFLASH != 0 && p.resume_mode != 0u) ? min(loop_end, p.step_end) : loop_end;
 
-    for (uint step = 0u; step < loop_end; step += blocks_per_tile) {
+    for (uint step = step_beg; step < step_stop; step += blocks_per_tile) {
         if (simd_id == 0u && simd_lane < 16u) {
             uint tp = 0xFFFFFFFFu;
             uint qm = 0u;
@@ -13128,7 +13419,7 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
                 const uint b_local = simd_lane / r_comp;
                 const uint t_local = simd_lane - b_local * r_comp;
                 const uint ub = step + b_local;
-                if (ub < loop_end) {
+                if (ub < step_stop) {
                     const uint entry = u_ptr[ub];
                     const uint blk = entry & 0x0FFFFFFFu;
                     const uint cand = blk * r_comp + t_local;
@@ -13139,7 +13430,7 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
                 }
             } else {
                 const uint cand = step + simd_lane;
-                if (cand < max_valid_kv) {
+                if (cand < step_stop) {
                     tp = cand;
                     qm = 0xFu;
                 }
@@ -13163,7 +13454,9 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
             const uint tp = sh.tok_pos[tk];
             threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(sh.kv_tile[tk]);
             if (tp != 0xFFFFFFFFu) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
                 if (KV_FMT == 0) {
                     if (p.head_dim == 256u) {
@@ -13260,7 +13553,9 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
             const uint tp = sh.tok_pos[tk];
             threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(sh.kv_tile[tk]);
             if (tp != 0xFFFFFFFFu) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
                 if (KV_FMT == 0) {
                     if (p.head_dim == 256u) {
@@ -13311,9 +13606,40 @@ static inline void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl(
 
         // 6. NAX O[32, 256] += P[32, 16] @ V[16, 256]
         op_pv.run(tP, tKV, cT_o);
-        if (step + blocks_per_tile < loop_end) {
+        if (step + blocks_per_tile < step_stop) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+    }
+
+    if (USE_MFLASH != 0 && (p.resume_mode == 1u || p.resume_mode == 2u)) {
+        if (col == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint r = hw_id + k * 8u;
+                if (r < active_rows) {
+                    const uint ql = r / gqa;
+                    const uint hr = r - ql * gqa;
+                    const ulong ml_slot = ((ulong)(q_base + ql) * (ulong)p.n_heads + (ulong)(head_base + hr)) * 2ul;
+                    resume_ml[ml_slot + 0ul] = m_i[k];
+                    resume_ml[ml_slot + 1ul] = l_i[k];
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT_o.get_capacity(); ++i) {
+            if (cT_o.is_valid_element(i)) {
+                auto idx = cT_o.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint d = (uint)idx[0];
+                if (r < active_rows && d < p.head_dim) {
+                    const uint ql = r / gqa;
+                    const uint hr = r - ql * gqa;
+                    const ulong out_base = ((ulong)(q_base + ql) * (ulong)p.n_heads + (ulong)(head_base + hr)) * (ulong)p.head_dim;
+                    out[out_base + d] = cT_o[i];
+                }
+            }
+        }
+        return;
     }
 
     if (col == 0u) {
@@ -13354,9 +13680,9 @@ kernel void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_f32(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaGqaNaxBq4Shared sh;
-    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<0, 1>(
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<0, 1, 0>(
         q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
-        union_blks, union_cnt, out, p, sh, tg_id, simd_lane, simd_id);
+        union_blks, union_cnt, out, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
 }
 
 kernel void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_i8(
@@ -13374,9 +13700,9 @@ kernel void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaGqaNaxBq4Shared sh;
-    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<1, 1>(
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<1, 1, 0>(
         q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
-        union_blks, union_cnt, out, p, sh, tg_id, simd_lane, simd_id);
+        union_blks, union_cnt, out, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
 }
 
 kernel void qwen4_qsa_sdpa_dense_prefill_gqa_nax_i8(
@@ -13392,9 +13718,9 @@ kernel void qwen4_qsa_sdpa_dense_prefill_gqa_nax_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaGqaNaxBq4Shared sh;
-    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<1, 0>(
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<1, 0, 0>(
         q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
-        nullptr, nullptr, out, p, sh, tg_id, simd_lane, simd_id);
+        nullptr, nullptr, out, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
 }
 
 kernel void qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32(
@@ -13408,13 +13734,136 @@ kernel void qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaGqaNaxBq4Shared sh;
-    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<0, 0>(
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<0, 0, 0>(
         q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
-        nullptr, nullptr, out, p, sh, tg_id, simd_lane, simd_id);
+        nullptr, nullptr, out, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_f32_mflash(
+    device const float* q          [[buffer(0)]],
+    device const float* k_cache    [[buffer(1)]],
+    device const float* v_cache    [[buffer(2)]],
+    device const uint* union_blks  [[buffer(3)]],
+    device const uint* union_cnt   [[buffer(4)]],
+    device float* out              [[buffer(5)]],
+    device const uint* blk_to_slot [[buffer(6)]],
+    device float* resume_ml        [[buffer(7)]],
+    constant QsaSdpaParams& p      [[buffer(8)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaGqaNaxBq4Shared sh;
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<0, 1, 1>(
+        q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
+        union_blks, union_cnt, out, blk_to_slot, resume_ml, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_prefill_gqa_nax_bq4_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device const uint* union_blks  [[buffer(5)]],
+    device const uint* union_cnt   [[buffer(6)]],
+    device float* out              [[buffer(7)]],
+    device const uint* blk_to_slot [[buffer(8)]],
+    device float* resume_ml        [[buffer(9)]],
+    constant QsaSdpaParams& p      [[buffer(10)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaGqaNaxBq4Shared sh;
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<1, 1, 1>(
+        q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
+        union_blks, union_cnt, out, blk_to_slot, resume_ml, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_dense_prefill_gqa_nax_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device float* out              [[buffer(5)]],
+    device const uint* blk_to_slot [[buffer(6)]],
+    device float* resume_ml        [[buffer(7)]],
+    constant QsaSdpaParams& p      [[buffer(8)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaGqaNaxBq4Shared sh;
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<1, 0, 1>(
+        q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
+        nullptr, nullptr, out, blk_to_slot, resume_ml, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_dense_prefill_gqa_nax_f32_mflash(
+    device const float* q          [[buffer(0)]],
+    device const float* k_cache    [[buffer(1)]],
+    device const float* v_cache    [[buffer(2)]],
+    device float* out              [[buffer(3)]],
+    device const uint* blk_to_slot [[buffer(4)]],
+    device float* resume_ml        [[buffer(5)]],
+    constant QsaSdpaParams& p      [[buffer(6)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaGqaNaxBq4Shared sh;
+    qwen4_qsa_sdpa_prefill_gqa_nax_bq4_impl<0, 0, 1>(
+        q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, out, blk_to_slot, resume_ml, p, sh, tg_id, simd_lane, simd_id);
 }
 #endif
 
-template <int KV_FMT, int IS_SPARSE>
+static inline void q4_splitk_load_sg_hd256(
+    device const float* sg_scratch,
+    uint head,
+    uint simd_id,
+    uint head_dim,
+    uint d0,
+    thread float4& acc_a,
+    thread float4& acc_b,
+    thread float& sg_max,
+    thread float& sg_sum,
+    thread bool& sg_active)
+{
+    const ulong base = ((ulong)head * 4ul + (ulong)simd_id) * (ulong)(head_dim + 4u);
+    acc_a = *reinterpret_cast<device const float4*>(sg_scratch + base + (ulong)d0);
+    acc_b = *reinterpret_cast<device const float4*>(sg_scratch + base + (ulong)d0 + 4ul);
+    sg_max = sg_scratch[base + (ulong)head_dim + 0ul];
+    sg_sum = sg_scratch[base + (ulong)head_dim + 1ul];
+    sg_active = (sg_scratch[base + (ulong)head_dim + 2ul] > 0.5f);
+}
+
+static inline void q4_splitk_save_sg_hd256(
+    device float* sg_scratch,
+    uint head,
+    uint simd_id,
+    uint simd_lane,
+    uint head_dim,
+    uint d0,
+    float4 acc_a,
+    float4 acc_b,
+    float sg_max,
+    float sg_sum,
+    bool sg_active)
+{
+    const ulong base = ((ulong)head * 4ul + (ulong)simd_id) * (ulong)(head_dim + 4u);
+    *reinterpret_cast<device float4*>(sg_scratch + base + (ulong)d0) = acc_a;
+    *reinterpret_cast<device float4*>(sg_scratch + base + (ulong)d0 + 4ul) = acc_b;
+    if (simd_lane == 0u) {
+        sg_scratch[base + (ulong)head_dim + 0ul] = sg_max;
+        sg_scratch[base + (ulong)head_dim + 1ul] = sg_sum;
+        sg_scratch[base + (ulong)head_dim + 2ul] = sg_active ? 1.0f : 0.0f;
+    }
+}
+
+template <int KV_FMT, int IS_SPARSE, int USE_MFLASH>
 static inline void qwen4_qsa_sdpa_splitk_impl(
     device const float* q,
     device const float* k_f32,
@@ -13427,6 +13876,8 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
     device const uint* num_selected,
     device float* partial_out,
     device float* partial_ml,
+    device const uint* blk_to_slot,
+    device float* sg_scratch,
     constant QsaSdpaParams& p,
     threadgroup QsaSplitkShared& sh,
     uint3 tg_id,
@@ -13435,7 +13886,7 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
     uint simd_groups)
 {
     const uint head = tg_id.x;
-    const uint split_id = tg_id.y;
+    const uint split_id = tg_id.y + ((USE_MFLASH != 0) ? p.split_start : 0u);
     const uint q_idx = tg_id.z;
     if (head >= p.n_heads || split_id >= p.num_splits || q_idx >= p.q_len) return;
 
@@ -13456,7 +13907,7 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
     const ulong part_out_base = part_slot * (ulong)p.head_dim;
 
     if (sb_begin >= sb_end) {
-        if (simd_id == 0u && simd_lane == 0u) {
+        if (simd_id == 0u && simd_lane == 0u && p.num_splits > 1u) {
             partial_ml[part_slot * 2ul + 0ul] = -FLT_MAX;
             partial_ml[part_slot * 2ul + 1ul] = 0.0f;
         }
@@ -13467,6 +13918,8 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
         return;
     }
 
+    const uint iter_beg = (USE_MFLASH != 0 && p.resume_mode != 0u) ? max(sb_begin, p.step_start) : sb_begin;
+    const uint iter_end = (USE_MFLASH != 0 && p.resume_mode != 0u) ? min(sb_end, p.step_end) : sb_end;
     const ulong q_base = slot_idx * (ulong)p.head_dim;
     const ulong head_tok_base = (ulong)kv_head * (ulong)p.max_seq;
 
@@ -13481,17 +13934,22 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
         float sg_max = -FLT_MAX;
         float sg_sum = 0.0f;
         bool sg_active = false;
+        if (USE_MFLASH != 0 && (p.resume_mode == 2u || p.resume_mode == 3u)) {
+            q4_splitk_load_sg_hd256(sg_scratch, head, simd_id, p.head_dim, d0, acc_a, acc_b, sg_max, sg_sum, sg_active);
+        }
 
         if (IS_SPARSE != 0) {
             const uint r = p.compress_ratio;
-            for (uint sb = sb_begin; sb < sb_end; ++sb) {
+            for (uint sb = iter_beg; sb < iter_end; ++sb) {
                 const uint blk = sel_ptr[sb];
                 const uint blk_start = blk * r;
                 if (blk_start >= valid_kv) continue;
                 const uint blk_end = min(blk_start + r, valid_kv);
 
                 for (uint tp = blk_start + simd_id; tp < blk_end; tp += simd_groups) {
-                    const ulong tok_idx = head_tok_base + (ulong)tp;
+                    const ulong tok_idx = (USE_MFLASH != 0)
+                        ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                        : (head_tok_base + (ulong)tp);
                     const ulong kv_base = tok_idx * 256ul + (ulong)d0;
                     float partial;
                     float4 va, vb;
@@ -13530,8 +13988,14 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
                 }
             }
         } else {
-            for (uint tp = sb_begin + simd_id; tp < sb_end; tp += simd_groups) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+            uint tp0 = sb_begin + simd_id;
+            if (tp0 < iter_beg) {
+                tp0 += ((iter_beg - tp0 + simd_groups - 1u) / simd_groups) * simd_groups;
+            }
+            for (uint tp = tp0; tp < iter_end; tp += simd_groups) {
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * 256ul + (ulong)d0;
                 float partial;
                 float4 va, vb;
@@ -13568,6 +14032,11 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
                     acc_b = fma(w, vb, acc_b);
                 }
             }
+        }
+
+        if (USE_MFLASH != 0 && (p.resume_mode == 1u || p.resume_mode == 2u)) {
+            q4_splitk_save_sg_hd256(sg_scratch, head, simd_id, simd_lane, p.head_dim, d0, acc_a, acc_b, sg_max, sg_sum, sg_active);
+            return;
         }
 
         if (simd_lane == 0u) {
@@ -13624,17 +14093,29 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
     float sg_max = -FLT_MAX;
     float sg_sum = 0.0f;
     bool sg_active = false;
+    if (USE_MFLASH != 0 && (p.resume_mode == 2u || p.resume_mode == 3u)) {
+        const ulong base = ((ulong)head * 4ul + (ulong)simd_id) * (ulong)(p.head_dim + 4u);
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            if (d < p.head_dim) acc[c] = sg_scratch[base + (ulong)d];
+        }
+        sg_max = sg_scratch[base + (ulong)p.head_dim + 0ul];
+        sg_sum = sg_scratch[base + (ulong)p.head_dim + 1ul];
+        sg_active = (sg_scratch[base + (ulong)p.head_dim + 2ul] > 0.5f);
+    }
 
     if (IS_SPARSE != 0) {
         const uint r = p.compress_ratio;
-        for (uint sb = sb_begin; sb < sb_end; ++sb) {
+        for (uint sb = iter_beg; sb < iter_end; ++sb) {
             const uint blk = sel_ptr[sb];
             const uint blk_start = blk * r;
             if (blk_start >= valid_kv) continue;
             const uint blk_end = min(blk_start + r, valid_kv);
 
             for (uint tp = blk_start + simd_id; tp < blk_end; tp += simd_groups) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * (ulong)p.head_dim;
                 float partial = 0.0f;
                 float v_val[8];
@@ -13679,8 +14160,14 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
             }
         }
     } else {
-        for (uint tp = sb_begin + simd_id; tp < sb_end; tp += simd_groups) {
-            const ulong tok_idx = head_tok_base + (ulong)tp;
+        uint tp0 = sb_begin + simd_id;
+        if (tp0 < iter_beg) {
+            tp0 += ((iter_beg - tp0 + simd_groups - 1u) / simd_groups) * simd_groups;
+        }
+        for (uint tp = tp0; tp < iter_end; tp += simd_groups) {
+            const ulong tok_idx = (USE_MFLASH != 0)
+                ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                : (head_tok_base + (ulong)tp);
             const ulong kv_base = tok_idx * (ulong)p.head_dim;
             float partial = 0.0f;
             float v_val[8];
@@ -13723,6 +14210,20 @@ static inline void qwen4_qsa_sdpa_splitk_impl(
                 for (uint c = 0u; c < num_chunks; ++c) acc[c] += w * v_val[c];
             }
         }
+    }
+
+    if (USE_MFLASH != 0 && (p.resume_mode == 1u || p.resume_mode == 2u)) {
+        const ulong base = ((ulong)head * 4ul + (ulong)simd_id) * (ulong)(p.head_dim + 4u);
+        for (uint c = 0u; c < num_chunks; ++c) {
+            const uint d = c * 32u + simd_lane;
+            if (d < p.head_dim) sg_scratch[base + (ulong)d] = acc[c];
+        }
+        if (simd_lane == 0u) {
+            sg_scratch[base + (ulong)p.head_dim + 0ul] = sg_max;
+            sg_scratch[base + (ulong)p.head_dim + 1ul] = sg_sum;
+            sg_scratch[base + (ulong)p.head_dim + 2ul] = sg_active ? 1.0f : 0.0f;
+        }
+        return;
     }
 
     if (simd_lane == 0u) {
@@ -13786,9 +14287,9 @@ kernel void qwen4_qsa_sdpa_splitk_f32(
     uint simd_groups               [[simdgroups_per_threadgroup]])
 {
     threadgroup QsaSplitkShared sh;
-    qwen4_qsa_sdpa_splitk_impl<0, 1>(
+    qwen4_qsa_sdpa_splitk_impl<0, 1, 0>(
         q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
-        sel_blocks, num_sel, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+        sel_blocks, num_sel, partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id, simd_groups);
 }
 
 kernel void qwen4_qsa_sdpa_splitk_i8(
@@ -13808,9 +14309,27 @@ kernel void qwen4_qsa_sdpa_splitk_i8(
     uint simd_groups               [[simdgroups_per_threadgroup]])
 {
     threadgroup QsaSplitkShared sh;
-    qwen4_qsa_sdpa_splitk_impl<1, 1>(
+    qwen4_qsa_sdpa_splitk_impl<1, 1, 0>(
         q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
-        sel_blocks, num_sel, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+        sel_blocks, num_sel, partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen4_qsa_sdpa_dense_splitk_f32(
+    device const float* q          [[buffer(0)]],
+    device const float* k_cache    [[buffer(1)]],
+    device const float* v_cache    [[buffer(2)]],
+    device float* partial_out      [[buffer(3)]],
+    device float* partial_ml       [[buffer(4)]],
+    constant QsaSdpaParams& p      [[buffer(5)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]],
+    uint simd_groups               [[simdgroups_per_threadgroup]])
+{
+    threadgroup QsaSplitkShared sh;
+    qwen4_qsa_sdpa_splitk_impl<0, 0, 0>(
+        q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id, simd_groups);
 }
 
 kernel void qwen4_qsa_sdpa_dense_splitk_i8(
@@ -13828,9 +14347,97 @@ kernel void qwen4_qsa_sdpa_dense_splitk_i8(
     uint simd_groups               [[simdgroups_per_threadgroup]])
 {
     threadgroup QsaSplitkShared sh;
-    qwen4_qsa_sdpa_splitk_impl<1, 0>(
+    qwen4_qsa_sdpa_splitk_impl<1, 0, 0>(
         q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
-        nullptr, nullptr, partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+        nullptr, nullptr, partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen4_qsa_sdpa_splitk_f32_mflash(
+    device const float* q          [[buffer(0)]],
+    device const float* k_cache    [[buffer(1)]],
+    device const float* v_cache    [[buffer(2)]],
+    device const uint* sel_blocks  [[buffer(3)]],
+    device const uint* num_sel     [[buffer(4)]],
+    device float* partial_out      [[buffer(5)]],
+    device float* partial_ml       [[buffer(6)]],
+    device const uint* blk_to_slot [[buffer(7)]],
+    device float* sg_scratch       [[buffer(8)]],
+    constant QsaSdpaParams& p      [[buffer(9)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]],
+    uint simd_groups               [[simdgroups_per_threadgroup]])
+{
+    threadgroup QsaSplitkShared sh;
+    qwen4_qsa_sdpa_splitk_impl<0, 1, 1>(
+        q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
+        sel_blocks, num_sel, partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen4_qsa_sdpa_dense_splitk_f32_mflash(
+    device const float* q          [[buffer(0)]],
+    device const float* k_cache    [[buffer(1)]],
+    device const float* v_cache    [[buffer(2)]],
+    device float* partial_out      [[buffer(3)]],
+    device float* partial_ml       [[buffer(4)]],
+    device const uint* blk_to_slot [[buffer(5)]],
+    device float* sg_scratch       [[buffer(6)]],
+    constant QsaSdpaParams& p      [[buffer(7)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]],
+    uint simd_groups               [[simdgroups_per_threadgroup]])
+{
+    threadgroup QsaSplitkShared sh;
+    qwen4_qsa_sdpa_splitk_impl<0, 0, 1>(
+        q, k_cache, v_cache, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen4_qsa_sdpa_splitk_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device const uint* sel_blocks  [[buffer(5)]],
+    device const uint* num_sel     [[buffer(6)]],
+    device float* partial_out      [[buffer(7)]],
+    device float* partial_ml       [[buffer(8)]],
+    device const uint* blk_to_slot [[buffer(9)]],
+    device float* sg_scratch       [[buffer(10)]],
+    constant QsaSdpaParams& p      [[buffer(11)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]],
+    uint simd_groups               [[simdgroups_per_threadgroup]])
+{
+    threadgroup QsaSplitkShared sh;
+    qwen4_qsa_sdpa_splitk_impl<1, 1, 1>(
+        q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
+        sel_blocks, num_sel, partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id, simd_groups);
+}
+
+kernel void qwen4_qsa_sdpa_dense_splitk_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device float* partial_out      [[buffer(5)]],
+    device float* partial_ml       [[buffer(6)]],
+    device const uint* blk_to_slot [[buffer(7)]],
+    device float* sg_scratch       [[buffer(8)]],
+    constant QsaSdpaParams& p      [[buffer(9)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]],
+    uint simd_groups               [[simdgroups_per_threadgroup]])
+{
+    threadgroup QsaSplitkShared sh;
+    qwen4_qsa_sdpa_splitk_impl<1, 0, 1>(
+        q, nullptr, nullptr, k_cache, v_cache, k_scales, v_scales,
+        nullptr, nullptr, partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id, simd_groups);
 }
 
 // ============================================================================
@@ -13850,7 +14457,7 @@ struct QsaSplitkGqa2Shared {
     float tg_acc[2][4][256];
 };
 
-template <int IS_SPARSE>
+template <int IS_SPARSE, int USE_MFLASH>
 static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
     device const float* q,
     device const char* k_i8,
@@ -13861,6 +14468,8 @@ static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
     device const uint* num_selected,
     device float* partial_out,
     device float* partial_ml,
+    device const uint* blk_to_slot,
+    device float* sg_scratch,
     constant QsaSdpaParams& p,
     threadgroup QsaSplitkGqa2Shared& sh,
     uint3 tg_id,
@@ -13868,7 +14477,7 @@ static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
     uint simd_id)
 {
     const uint head0 = tg_id.x * 2u;
-    const uint split_id = tg_id.y;
+    const uint split_id = tg_id.y + ((USE_MFLASH != 0) ? p.split_start : 0u);
     const uint q_idx = tg_id.z;
     if (head0 + 1u >= p.n_heads || split_id >= p.num_splits || q_idx >= p.q_len) return;
 
@@ -13905,6 +14514,9 @@ static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
         return;
     }
 
+    const uint iter_beg = (USE_MFLASH != 0 && p.resume_mode != 0u) ? max(sb_begin, p.step_start) : sb_begin;
+    const uint iter_end = (USE_MFLASH != 0 && p.resume_mode != 0u) ? min(sb_end, p.step_end) : sb_end;
+
     const uint d0 = simd_lane * 8u;
     const uint g64 = simd_lane >> 3;
     const ulong head_tok_base = (ulong)kv_head * (ulong)p.max_seq;
@@ -13919,17 +14531,25 @@ static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
     float sg_max0 = -FLT_MAX, sg_sum0 = 0.0f;
     float sg_max1 = -FLT_MAX, sg_sum1 = 0.0f;
     bool sg_active = false;
+    if (USE_MFLASH != 0 && (p.resume_mode == 2u || p.resume_mode == 3u)) {
+        bool a0 = false, a1 = false;
+        q4_splitk_load_sg_hd256(sg_scratch, head0 + 0u, simd_id, 256u, d0, acc_a0, acc_b0, sg_max0, sg_sum0, a0);
+        q4_splitk_load_sg_hd256(sg_scratch, head0 + 1u, simd_id, 256u, d0, acc_a1, acc_b1, sg_max1, sg_sum1, a1);
+        sg_active = a0;
+    }
 
     if (IS_SPARSE != 0) {
         const uint r = p.compress_ratio;
-        for (uint sb = sb_begin; sb < sb_end; ++sb) {
+        for (uint sb = iter_beg; sb < iter_end; ++sb) {
             const uint blk = sel_ptr[sb];
             const uint blk_start = blk * r;
             if (blk_start >= valid_kv) continue;
             const uint blk_end = min(blk_start + r, valid_kv);
 
             for (uint tp = blk_start + simd_id; tp < blk_end; tp += 4u) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * 256ul + (ulong)d0;
                 const float ks = float(k_scales[tok_idx * 4ul + (ulong)g64]);
                 const float vs = float(v_scales[tok_idx * 4ul + (ulong)g64]);
@@ -13976,8 +14596,14 @@ static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
             }
         }
     } else {
-        for (uint tp = sb_begin + simd_id; tp < sb_end; tp += 4u) {
-            const ulong tok_idx = head_tok_base + (ulong)tp;
+        uint tp0 = sb_begin + simd_id;
+        if (tp0 < iter_beg) {
+            tp0 += ((iter_beg - tp0 + 3u) >> 2) * 4u;
+        }
+        for (uint tp = tp0; tp < iter_end; tp += 4u) {
+            const ulong tok_idx = (USE_MFLASH != 0)
+                ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                : (head_tok_base + (ulong)tp);
             const ulong kv_base = tok_idx * 256ul + (ulong)d0;
             const float ks = float(k_scales[tok_idx * 4ul + (ulong)g64]);
             const float vs = float(v_scales[tok_idx * 4ul + (ulong)g64]);
@@ -14022,6 +14648,12 @@ static inline void qwen4_qsa_sdpa_splitk_gqa2_i8_impl(
                 }
             }
         }
+    }
+
+    if (USE_MFLASH != 0 && (p.resume_mode == 1u || p.resume_mode == 2u)) {
+        q4_splitk_save_sg_hd256(sg_scratch, head0 + 0u, simd_id, simd_lane, 256u, d0, acc_a0, acc_b0, sg_max0, sg_sum0, sg_active);
+        q4_splitk_save_sg_hd256(sg_scratch, head0 + 1u, simd_id, simd_lane, 256u, d0, acc_a1, acc_b1, sg_max1, sg_sum1, sg_active);
+        return;
     }
 
     if (simd_lane == 0u) {
@@ -14090,9 +14722,9 @@ kernel void qwen4_qsa_sdpa_splitk_gqa2_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaSplitkGqa2Shared sh;
-    qwen4_qsa_sdpa_splitk_gqa2_i8_impl<1>(
+    qwen4_qsa_sdpa_splitk_gqa2_i8_impl<1, 0>(
         q, k_cache, v_cache, k_scales, v_scales, sel_blocks, num_sel,
-        partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id);
+        partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
 }
 
 kernel void qwen4_qsa_sdpa_dense_splitk_gqa2_i8(
@@ -14109,9 +14741,53 @@ kernel void qwen4_qsa_sdpa_dense_splitk_gqa2_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaSplitkGqa2Shared sh;
-    qwen4_qsa_sdpa_splitk_gqa2_i8_impl<0>(
+    qwen4_qsa_sdpa_splitk_gqa2_i8_impl<0, 0>(
         q, k_cache, v_cache, k_scales, v_scales, nullptr, nullptr,
-        partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id);
+        partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_splitk_gqa2_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device const uint* sel_blocks  [[buffer(5)]],
+    device const uint* num_sel     [[buffer(6)]],
+    device float* partial_out      [[buffer(7)]],
+    device float* partial_ml       [[buffer(8)]],
+    device const uint* blk_to_slot [[buffer(9)]],
+    device float* sg_scratch       [[buffer(10)]],
+    constant QsaSdpaParams& p      [[buffer(11)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaSplitkGqa2Shared sh;
+    qwen4_qsa_sdpa_splitk_gqa2_i8_impl<1, 1>(
+        q, k_cache, v_cache, k_scales, v_scales, sel_blocks, num_sel,
+        partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_dense_splitk_gqa2_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device float* partial_out      [[buffer(5)]],
+    device float* partial_ml       [[buffer(6)]],
+    device const uint* blk_to_slot [[buffer(7)]],
+    device float* sg_scratch       [[buffer(8)]],
+    constant QsaSdpaParams& p      [[buffer(9)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaSplitkGqa2Shared sh;
+    qwen4_qsa_sdpa_splitk_gqa2_i8_impl<0, 1>(
+        q, k_cache, v_cache, k_scales, v_scales, nullptr, nullptr,
+        partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id);
 }
 
 // Zero-Barrier 4-Head GQA Split-K Decode/Verify (M >= 3, head_dim == 256, kv=i8):
@@ -14126,7 +14802,7 @@ struct QsaSplitkGqa4Shared {
     float tg_acc[4][256];
 };
 
-template <int IS_SPARSE>
+template <int IS_SPARSE, int USE_MFLASH>
 static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
     device const float* q,
     device const char* k_i8,
@@ -14137,6 +14813,8 @@ static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
     device const uint* num_selected,
     device float* partial_out,
     device float* partial_ml,
+    device const uint* blk_to_slot,
+    device float* sg_scratch,
     constant QsaSdpaParams& p,
     threadgroup QsaSplitkGqa4Shared& sh,
     uint3 tg_id,
@@ -14144,7 +14822,7 @@ static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
     uint simd_id)
 {
     const uint head0 = tg_id.x * 4u;
-    const uint split_id = tg_id.y;
+    const uint split_id = tg_id.y + ((USE_MFLASH != 0) ? p.split_start : 0u);
     const uint q_idx = tg_id.z;
     if (head0 + 3u >= p.n_heads || split_id >= p.num_splits || q_idx >= p.q_len) return;
 
@@ -14177,6 +14855,9 @@ static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
         return;
     }
 
+    const uint iter_beg = (USE_MFLASH != 0 && p.resume_mode != 0u) ? max(sb_begin, p.step_start) : sb_begin;
+    const uint iter_end = (USE_MFLASH != 0 && p.resume_mode != 0u) ? min(sb_end, p.step_end) : sb_end;
+
     const uint d0 = simd_lane * 8u;
     const uint g64 = simd_lane >> 3;
     const ulong head_tok_base = (ulong)kv_head * (ulong)p.max_seq;
@@ -14195,17 +14876,27 @@ static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
         sg_sum[h] = 0.0f;
     }
     bool sg_active = false;
+    if (USE_MFLASH != 0 && (p.resume_mode == 2u || p.resume_mode == 3u)) {
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 4u; ++h) {
+            bool ah = false;
+            q4_splitk_load_sg_hd256(sg_scratch, head0 + h, simd_id, 256u, d0, acc_a[h], acc_b[h], sg_max[h], sg_sum[h], ah);
+            if (h == 0u) sg_active = ah;
+        }
+    }
 
     if (IS_SPARSE != 0) {
         const uint r = p.compress_ratio;
-        for (uint sb = sb_begin; sb < sb_end; ++sb) {
+        for (uint sb = iter_beg; sb < iter_end; ++sb) {
             const uint blk = sel_ptr[sb];
             const uint blk_start = blk * r;
             if (blk_start >= valid_kv) continue;
             const uint blk_end = min(blk_start + r, valid_kv);
 
             for (uint tp = blk_start + simd_id; tp < blk_end; tp += 4u) {
-                const ulong tok_idx = head_tok_base + (ulong)tp;
+                const ulong tok_idx = (USE_MFLASH != 0)
+                    ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                    : (head_tok_base + (ulong)tp);
                 const ulong kv_base = tok_idx * 256ul + (ulong)d0;
                 const float ks = float(k_scales[tok_idx * 4ul + (ulong)g64]);
                 const float vs = float(v_scales[tok_idx * 4ul + (ulong)g64]);
@@ -14238,8 +14929,14 @@ static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
             }
         }
     } else {
-        for (uint tp = sb_begin + simd_id; tp < sb_end; tp += 4u) {
-            const ulong tok_idx = head_tok_base + (ulong)tp;
+        uint tp0 = sb_begin + simd_id;
+        if (tp0 < iter_beg) {
+            tp0 += ((iter_beg - tp0 + 3u) >> 2) * 4u;
+        }
+        for (uint tp = tp0; tp < iter_end; tp += 4u) {
+            const ulong tok_idx = (USE_MFLASH != 0)
+                ? q4_mflash_tok_idx(head_tok_base, tp, blk_to_slot)
+                : (head_tok_base + (ulong)tp);
             const ulong kv_base = tok_idx * 256ul + (ulong)d0;
             const float ks = float(k_scales[tok_idx * 4ul + (ulong)g64]);
             const float vs = float(v_scales[tok_idx * 4ul + (ulong)g64]);
@@ -14270,6 +14967,14 @@ static inline void qwen4_qsa_sdpa_splitk_gqa4_i8_impl(
             }
             sg_active = true;
         }
+    }
+
+    if (USE_MFLASH != 0 && (p.resume_mode == 1u || p.resume_mode == 2u)) {
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 4u; ++h) {
+            q4_splitk_save_sg_hd256(sg_scratch, head0 + h, simd_id, simd_lane, 256u, d0, acc_a[h], acc_b[h], sg_max[h], sg_sum[h], sg_active);
+        }
+        return;
     }
 
     // Epilogue: reuse single 4 KiB `sh.tg_acc` sequentially across the 4 heads
@@ -14328,9 +15033,9 @@ kernel void qwen4_qsa_sdpa_splitk_gqa4_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaSplitkGqa4Shared sh;
-    qwen4_qsa_sdpa_splitk_gqa4_i8_impl<1>(
+    qwen4_qsa_sdpa_splitk_gqa4_i8_impl<1, 0>(
         q, k_cache, v_cache, k_scales, v_scales, sel_blocks, num_sel,
-        partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id);
+        partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
 }
 
 kernel void qwen4_qsa_sdpa_dense_splitk_gqa4_i8(
@@ -14347,9 +15052,53 @@ kernel void qwen4_qsa_sdpa_dense_splitk_gqa4_i8(
     uint simd_id                   [[simdgroup_index_in_threadgroup]])
 {
     threadgroup QsaSplitkGqa4Shared sh;
-    qwen4_qsa_sdpa_splitk_gqa4_i8_impl<0>(
+    qwen4_qsa_sdpa_splitk_gqa4_i8_impl<0, 0>(
         q, k_cache, v_cache, k_scales, v_scales, nullptr, nullptr,
-        partial_out, partial_ml, p, sh, tg_id, simd_lane, simd_id);
+        partial_out, partial_ml, nullptr, nullptr, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_splitk_gqa4_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device const uint* sel_blocks  [[buffer(5)]],
+    device const uint* num_sel     [[buffer(6)]],
+    device float* partial_out      [[buffer(7)]],
+    device float* partial_ml       [[buffer(8)]],
+    device const uint* blk_to_slot [[buffer(9)]],
+    device float* sg_scratch       [[buffer(10)]],
+    constant QsaSdpaParams& p      [[buffer(11)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaSplitkGqa4Shared sh;
+    qwen4_qsa_sdpa_splitk_gqa4_i8_impl<1, 1>(
+        q, k_cache, v_cache, k_scales, v_scales, sel_blocks, num_sel,
+        partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id);
+}
+
+kernel void qwen4_qsa_sdpa_dense_splitk_gqa4_i8_mflash(
+    device const float* q          [[buffer(0)]],
+    device const char* k_cache     [[buffer(1)]],
+    device const char* v_cache     [[buffer(2)]],
+    device const half* k_scales    [[buffer(3)]],
+    device const half* v_scales    [[buffer(4)]],
+    device float* partial_out      [[buffer(5)]],
+    device float* partial_ml       [[buffer(6)]],
+    device const uint* blk_to_slot [[buffer(7)]],
+    device float* sg_scratch       [[buffer(8)]],
+    constant QsaSdpaParams& p      [[buffer(9)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup QsaSplitkGqa4Shared sh;
+    qwen4_qsa_sdpa_splitk_gqa4_i8_impl<0, 1>(
+        q, k_cache, v_cache, k_scales, v_scales, nullptr, nullptr,
+        partial_out, partial_ml, blk_to_slot, sg_scratch, p, sh, tg_id, simd_lane, simd_id);
 }
 
 // GQA-8 Split-K INT8 SDPA (hd == 256, GQA >= 8): 8 Q-heads share ONE KV head load (`uint2` 8B loads)!

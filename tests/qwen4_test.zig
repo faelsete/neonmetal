@@ -5699,3 +5699,397 @@ test "QWEN4-21: SSD KV disk cache save/reset/load 0-ULP parity, model_fingerprin
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-22: MFlash-Metal (--kv-hot-tokens) O(1) LRU + F_NOCACHE spill/reload, 0-ULP parity (>256 tok), growth/batch/disk-cache, CLI (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    const mf_cache_dir = "zig-out/test-mflash-rfkv";
+    const rfrt_path_hd256 = "zig-out/test-mflash-hd256.rfrt";
+    const rfrt_path_hd64 = "zig-out/test-mflash-hd64.rfrt";
+    dir.deleteTree(io, mf_cache_dir) catch {};
+    defer dir.deleteTree(io, mf_cache_dir) catch {};
+    defer dir.deleteFile(io, rfrt_path_hd256) catch {};
+    defer dir.deleteFile(io, rfrt_path_hd64) catch {};
+
+    // 0. CLI flag parsing for `--kv-hot-tokens` on both `serve` and `generate-qwen4`
+    {
+        const s_def = try refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt" });
+        try testing.expectEqual(@as(usize, 0), s_def.serve.kv_hot_tokens);
+
+        const s_on = try refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--kv-hot-tokens", "16384" });
+        try testing.expectEqual(@as(usize, 16384), s_on.serve.kv_hot_tokens);
+
+        const s_zero = try refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--kv-hot-tokens", "0" });
+        try testing.expectEqual(@as(usize, 0), s_zero.serve.kv_hot_tokens);
+
+        const g_def = try refract.cli.parseArgs(&.{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi" });
+        try testing.expectEqual(@as(usize, 0), g_def.generate_qwen4.kv_hot_tokens);
+
+        const g_on = try refract.cli.parseArgs(&.{ "generate-qwen4", "--model", "m.rfrt", "--tokenizer", "t.json", "--prompt", "hi", "--kv-hot-tokens", "64" });
+        try testing.expectEqual(@as(usize, 64), g_on.generate_qwen4.kv_hot_tokens);
+
+        try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--kv-hot-tokens", "abc" }));
+    }
+
+    var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+    defer q4_k.deinit();
+    var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+    defer q38_k.deinit();
+
+    // 1. Realistic QSA shape (`head_dim = 256, n_heads = 8, n_kv = 1, r = 16, budget = 64, MTP + PLE`)
+    //    `kv_hot_tokens = 64` (4 blocks/layer) forced across >280 tokens vs `kv_hot_tokens = 0` reference!
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.num_attention_heads = 8;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 256;
+        cfg.partial_rotary_factor = 0.25;
+        cfg.mrope_section = .{ 16, 8, 8 };
+        cfg.indexer_compress_ratio = 16;
+        cfg.indexer_budget = 64;
+        cfg.has_mtp = true;
+        cfg.has_vision = false;
+        cfg.max_position_embeddings = 512;
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2026_F2B1);
+        defer host.deinit();
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, rfrt_path_hd256, &host);
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, rfrt_path_hd256);
+        defer mw.deinit();
+
+        var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 512,
+            .initial_kv_cap = 128,
+            .max_prefill_chunk = 256,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer sess_ref.deinit();
+        sess_ref.setMtpEnabled(true);
+
+        var sess_mf = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 512,
+            .initial_kv_cap = 128,
+            .kv_hot_tokens = 64,
+            .max_prefill_chunk = 256,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer sess_mf.deinit();
+        sess_mf.setMtpEnabled(true);
+
+        var seq_buf: [300]u32 = undefined;
+        for (&seq_buf, 0..) |*p, i| p.* = @intCast((i * 19 + 7) % 110);
+
+        // 1a. Resident fast path (`seq_len = 48 <= 64`): ZERO spills, ZERO reloads, NO spill file, 0-ULP!
+        const ref_48 = try allocator.dupe(f32, try sess_ref.prefill(seq_buf[0..48]));
+        defer allocator.free(ref_48);
+        const mf_48 = try allocator.dupe(f32, try sess_mf.prefill(seq_buf[0..48]));
+        defer allocator.free(mf_48);
+        try testing.expectEqualSlices(u32, @ptrCast(ref_48), @ptrCast(mf_48));
+        try testing.expectEqual(@as(u64, 0), sess_mf.mflash_kv.?.spills);
+        try testing.expectEqual(@as(u64, 0), sess_mf.mflash_kv.?.reloads);
+        try testing.expect(!sess_mf.mflash_kv.?.hasSpillFile());
+
+        try sess_ref.savePrefixCheckpoint(0);
+        try sess_mf.savePrefixCheckpoint(0);
+
+        // 1b. Chunked prefill forcing multiple evictions & SSD reloads (`48 -> 144 -> 268` tokens > 256!)
+        const ref_144 = try allocator.dupe(f32, try sess_ref.prefill(seq_buf[48..144]));
+        defer allocator.free(ref_144);
+        const mf_144 = try allocator.dupe(f32, try sess_mf.prefill(seq_buf[48..144]));
+        defer allocator.free(mf_144);
+        try testing.expectEqualSlices(u32, @ptrCast(ref_144), @ptrCast(mf_144));
+
+        const ref_268 = try allocator.dupe(f32, try sess_ref.prefill(seq_buf[144..268]));
+        defer allocator.free(ref_268);
+        const mf_268 = try allocator.dupe(f32, try sess_mf.prefill(seq_buf[144..268]));
+        defer allocator.free(mf_268);
+        try testing.expectEqualSlices(u32, @ptrCast(ref_268), @ptrCast(mf_268));
+
+        try testing.expect(sess_mf.mflash_kv.?.spills > 0);
+        try testing.expect(sess_mf.mflash_kv.?.reloads > 0);
+        try testing.expect(sess_mf.mflash_kv.?.hasSpillFile());
+        try testing.expect(sess_mf.mtp_mflash_kv.?.spills > 0);
+
+        // 1c. Sequential `decodeStep` + `decodeStepGreedy` (`268 -> 282` tokens) + `mtpDraftStepGreedy` -> 0-ULP!
+        for (268..278) |ti| {
+            const d_ref = try allocator.dupe(f32, try sess_ref.decodeStep(seq_buf[ti]));
+            defer allocator.free(d_ref);
+            const d_mf = try allocator.dupe(f32, try sess_mf.decodeStep(seq_buf[ti]));
+            defer allocator.free(d_mf);
+            try testing.expectEqualSlices(u32, @ptrCast(d_ref), @ptrCast(d_mf));
+        }
+
+        for (278..282) |ti| {
+            const g_ref = try sess_ref.decodeStepGreedy(seq_buf[ti]);
+            const g_mf = try sess_mf.decodeStepGreedy(seq_buf[ti]);
+            try testing.expectEqual(g_ref, g_mf);
+
+            const m_ref = try sess_ref.mtpDraftStepGreedy(&.{}, g_ref, false);
+            const m_mf = try sess_mf.mtpDraftStepGreedy(&.{}, g_mf, false);
+            try testing.expectEqual(m_ref.token_id, m_mf.token_id);
+            try testing.expectEqual(@as(u32, @bitCast(m_ref.prob)), @as(u32, @bitCast(m_mf.prob)));
+        }
+
+        // 1d. Speculative `snapshotState` + `verifyDraftTokens` + `restoreStateTo(1)` at >280 tokens -> 0-ULP!
+        try sess_ref.snapshotState();
+        try sess_mf.snapshotState();
+        const draft = [_]u32{ 11, 22, 33, 44 };
+        const v_ref = try allocator.dupe(f32, try sess_ref.verifyDraftTokens(&draft));
+        defer allocator.free(v_ref);
+        const v_mf = try allocator.dupe(f32, try sess_mf.verifyDraftTokens(&draft));
+        defer allocator.free(v_mf);
+        try testing.expectEqualSlices(u32, @ptrCast(v_ref), @ptrCast(v_mf));
+        try sess_ref.restoreStateTo(1);
+        try sess_mf.restoreStateTo(1);
+        const post_rb_ref = try allocator.dupe(f32, try sess_ref.decodeStep(seq_buf[283]));
+        defer allocator.free(post_rb_ref);
+        const post_rb_mf = try allocator.dupe(f32, try sess_mf.decodeStep(seq_buf[283]));
+        defer allocator.free(post_rb_mf);
+        try testing.expectEqualSlices(u32, @ptrCast(post_rb_ref), @ptrCast(post_rb_mf));
+
+        // 1e. Phase 2A `kv_disk_cache.save()` -> `reset()` -> `kv_disk_cache.load()` on MFlash (`seq_len = 268`)
+        var sess_ref_268 = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 512,
+            .initial_kv_cap = 128,
+            .max_prefill_chunk = 256,
+            .kv_precision = .i8,
+        });
+        defer sess_ref_268.deinit();
+        sess_ref_268.setMtpEnabled(true);
+        const ref_disk_lg = try allocator.dupe(f32, try sess_ref_268.prefill(seq_buf[0..268]));
+        defer allocator.free(ref_disk_lg);
+
+        var sess_disk_src = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 512,
+            .initial_kv_cap = 128,
+            .kv_hot_tokens = 64,
+            .max_prefill_chunk = 256,
+            .kv_precision = .i8,
+        });
+        defer sess_disk_src.deinit();
+        sess_disk_src.setMtpEnabled(true);
+        const disk_lg = try allocator.dupe(f32, try sess_disk_src.prefill(seq_buf[0..268]));
+        defer allocator.free(disk_lg);
+        try testing.expectEqualSlices(u32, @ptrCast(ref_disk_lg), @ptrCast(disk_lg));
+
+        const saved = try qwen4.kv_disk_cache.save(allocator, io, mf_cache_dir, mw.model_fingerprint, &sess_disk_src, seq_buf[0..268], .{
+            .logits = disk_lg,
+        });
+        try testing.expectEqual(@as(usize, 268), saved.seq_len);
+
+        try sess_disk_src.reset();
+        var best_disk = (try qwen4.kv_disk_cache.findBestMatch(allocator, io, mf_cache_dir, mw.model_fingerprint, .i8, seq_buf[0..275], .{})) orelse
+            return error.TestUnexpectedResult;
+        defer best_disk.deinit(allocator);
+
+        const loaded_lg = try allocator.alloc(f32, cfg.vocab_size);
+        defer allocator.free(loaded_lg);
+        const lres = try qwen4.kv_disk_cache.load(allocator, io, best_disk.file_path, &sess_disk_src, .{
+            .expected_fingerprint = mw.model_fingerprint,
+            .logits_out = loaded_lg,
+        });
+        try testing.expectEqual(@as(usize, 268), lres.seq_len);
+        try testing.expectEqualSlices(u32, @ptrCast(ref_disk_lg), @ptrCast(loaded_lg));
+
+        // Compare reloaded MFlash session decode directly against `sess_ref_268`!
+        var step_268_ref: ?[]f32 = null;
+        defer if (step_268_ref) |s| allocator.free(s);
+        for (268..273) |ti| {
+            const rl = try allocator.dupe(f32, try sess_ref_268.decodeStep(seq_buf[ti]));
+            defer allocator.free(rl);
+            const ml = try allocator.dupe(f32, try sess_disk_src.decodeStep(seq_buf[ti]));
+            defer allocator.free(ml);
+            try testing.expectEqualSlices(u32, @ptrCast(rl), @ptrCast(ml));
+            if (ti == 268) step_268_ref = try allocator.dupe(f32, rl);
+        }
+
+        // Cross-compatibility: load the MFlash `.rfkv` file into pure-RAM `sess_ref_268` and verify decode 0-ULP!
+        try sess_ref_268.reset();
+        const rl2 = try qwen4.kv_disk_cache.load(allocator, io, best_disk.file_path, &sess_ref_268, .{
+            .expected_fingerprint = mw.model_fingerprint,
+        });
+        try testing.expectEqual(@as(usize, 268), rl2.seq_len);
+        const cross_268 = try allocator.dupe(f32, try sess_ref_268.decodeStep(seq_buf[268]));
+        defer allocator.free(cross_268);
+        try testing.expectEqualSlices(u32, @ptrCast(step_268_ref.?), @ptrCast(cross_268));
+
+        // 1f. Checkpoint restore AFTER eviction (`pos = 285 -> 48`), then decode -> 0-ULP!
+        try sess_ref.restorePrefixCheckpoint(0);
+        try sess_mf.restorePrefixCheckpoint(0);
+        for (48..54) |ti| {
+            const rl = try allocator.dupe(f32, try sess_ref.decodeStep(seq_buf[ti]));
+            defer allocator.free(rl);
+            const ml = try allocator.dupe(f32, try sess_mf.decodeStep(seq_buf[ti]));
+            defer allocator.free(ml);
+            try testing.expectEqualSlices(u32, @ptrCast(rl), @ptrCast(ml));
+        }
+    }
+
+    // 2. Dynamic `idx_block_k` / `blk_to_slot` growth (`64 -> 128 -> 256 -> 512`), `reset()` shrink,
+    //    `.f32` MFlash parity, and batched slots (`prefillBatchSlots` + `decodeBatchStep` + `copyFromSessionToBatchSlot`)
+    {
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.indexer_compress_ratio = 16;
+        cfg.indexer_budget = 64;
+        cfg.has_vision = false;
+        cfg.max_position_embeddings = 512;
+
+        var host = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2026_F2B2);
+        defer host.deinit();
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, rfrt_path_hd64, &host);
+
+        var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, rfrt_path_hd64);
+        defer mw.deinit();
+
+        var seq_buf: [280]u32 = undefined;
+        for (&seq_buf, 0..) |*p, i| p.* = @intCast((i * 13 + 3) % 105);
+
+        // 2a. Tiny `initial_kv_cap = 64` dynamic growth across 280 tokens + shrink on `reset()`
+        var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 512,
+            .initial_kv_cap = 64,
+            .max_prefill_chunk = 128,
+            .kv_precision = .i8,
+        });
+        defer sess_ref.deinit();
+
+        var sess_mf = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 512,
+            .initial_kv_cap = 64,
+            .kv_hot_tokens = 64,
+            .max_prefill_chunk = 128,
+            .kv_precision = .i8,
+        });
+        defer sess_mf.deinit();
+
+        const r272 = try allocator.dupe(f32, try sess_ref.prefill(seq_buf[0..272]));
+        defer allocator.free(r272);
+        const m272 = try allocator.dupe(f32, try sess_mf.prefill(seq_buf[0..272]));
+        defer allocator.free(m272);
+        try testing.expectEqualSlices(u32, @ptrCast(r272), @ptrCast(m272));
+        try testing.expect(sess_mf.kv_cap >= 272);
+        try testing.expect(sess_mf.mflash_kv.?.spills > 0);
+        try testing.expect(sess_mf.mflash_kv.?.reloads > 0);
+
+        for (272..276) |ti| {
+            const rl = try allocator.dupe(f32, try sess_ref.decodeStep(seq_buf[ti]));
+            defer allocator.free(rl);
+            const ml = try allocator.dupe(f32, try sess_mf.decodeStep(seq_buf[ti]));
+            defer allocator.free(ml);
+            try testing.expectEqualSlices(u32, @ptrCast(rl), @ptrCast(ml));
+        }
+
+        // `kv_cap = 512 > 4 * 64` -> reset() must shrink back to `64` cleanly and remain 0-ULP!
+        try sess_ref.reset();
+        try sess_mf.reset();
+        try testing.expectEqual(@as(usize, 64), sess_mf.kv_cap);
+        const r_post_reset = try allocator.dupe(f32, try sess_ref.prefill(seq_buf[0..80]));
+        defer allocator.free(r_post_reset);
+        const m_post_reset = try allocator.dupe(f32, try sess_mf.prefill(seq_buf[0..80]));
+        defer allocator.free(m_post_reset);
+        try testing.expectEqualSlices(u32, @ptrCast(r_post_reset), @ptrCast(m_post_reset));
+
+        // 2b. `.f32` MFlash `kv_hot_tokens = 64` vs `0` (`seq_len = 80 > 64` + decode)
+        var sess_f32_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .initial_kv_cap = 64,
+            .max_prefill_chunk = 128,
+            .kv_precision = .f32,
+        });
+        defer sess_f32_ref.deinit();
+        var sess_f32_mf = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
+            .max_seq = 256,
+            .initial_kv_cap = 64,
+            .kv_hot_tokens = 64,
+            .max_prefill_chunk = 128,
+            .kv_precision = .f32,
+        });
+        defer sess_f32_mf.deinit();
+
+        const r_f32 = try allocator.dupe(f32, try sess_f32_ref.prefill(seq_buf[0..80]));
+        defer allocator.free(r_f32);
+        const m_f32 = try allocator.dupe(f32, try sess_f32_mf.prefill(seq_buf[0..80]));
+        defer allocator.free(m_f32);
+        try testing.expectEqualSlices(u32, @ptrCast(r_f32), @ptrCast(m_f32));
+        for (80..84) |ti| {
+            const rl = try allocator.dupe(f32, try sess_f32_ref.decodeStep(seq_buf[ti]));
+            defer allocator.free(rl);
+            const ml = try allocator.dupe(f32, try sess_f32_mf.decodeStep(seq_buf[ti]));
+            defer allocator.free(ml);
+            try testing.expectEqualSlices(u32, @ptrCast(rl), @ptrCast(ml));
+        }
+
+        // 2c. Continuous Batching (`prefillBatchSlots` + `decodeBatchStep` + `decodeBatchStepGreedy` + handover)
+        try sess_ref.reset();
+        try sess_mf.reset();
+        const p0 = seq_buf[0..76];
+        const p1 = seq_buf[10..102];
+
+        try sess_ref.resetBatchSlot(0);
+        try sess_ref.resetBatchSlot(1);
+        try sess_mf.resetBatchSlot(0);
+        try sess_mf.resetBatchSlot(1);
+
+        _ = try sess_ref.prefillBatchSlots(&.{ 0, 1 }, &.{ p0[0..48], p1[0..48] }, &.{ false, false });
+        _ = try sess_mf.prefillBatchSlots(&.{ 0, 1 }, &.{ p0[0..48], p1[0..48] }, &.{ false, false });
+        const pb_ref = try allocator.dupe(f32, try sess_ref.prefillBatchSlots(&.{ 0, 1 }, &.{ p0[48..], p1[48..] }, &.{ true, true }));
+        defer allocator.free(pb_ref);
+        const pb_mf = try allocator.dupe(f32, try sess_mf.prefillBatchSlots(&.{ 0, 1 }, &.{ p0[48..], p1[48..] }, &.{ true, true }));
+        defer allocator.free(pb_mf);
+        try testing.expectEqualSlices(u32, @ptrCast(pb_ref), @ptrCast(pb_mf));
+
+        var cur = [2]u32{
+            argmaxF32(pb_ref[0..cfg.vocab_size]),
+            argmaxF32(pb_ref[cfg.vocab_size .. 2 * cfg.vocab_size]),
+        };
+        for (0..4) |step| {
+            if ((step & 1) == 0) {
+                const db_ref = try allocator.dupe(f32, try sess_ref.decodeBatchStep(&.{ 0, 1 }, &cur));
+                defer allocator.free(db_ref);
+                const db_mf = try allocator.dupe(f32, try sess_mf.decodeBatchStep(&.{ 0, 1 }, &cur));
+                defer allocator.free(db_mf);
+                try testing.expectEqualSlices(u32, @ptrCast(db_ref), @ptrCast(db_mf));
+                cur[0] = argmaxF32(db_ref[0..cfg.vocab_size]);
+                cur[1] = argmaxF32(db_ref[cfg.vocab_size .. 2 * cfg.vocab_size]);
+            } else {
+                const dg_ref = try sess_ref.decodeBatchStepGreedy(&.{ 0, 1 }, &cur);
+                const g0 = dg_ref[0];
+                const g1 = dg_ref[1];
+                const dg_mf = try sess_mf.decodeBatchStepGreedy(&.{ 0, 1 }, &cur);
+                try testing.expectEqual(g0, dg_mf[0]);
+                try testing.expectEqual(g1, dg_mf[1]);
+                cur[0] = g0;
+                cur[1] = g1;
+            }
+        }
+        sess_ref.releaseBatchSlot(0);
+        sess_ref.releaseBatchSlot(1);
+        sess_mf.releaseBatchSlot(0);
+        sess_mf.releaseBatchSlot(1);
+
+        // Handover from spilled main session (`pos = 80 > 64`) to batch slot 0 -> 0-ULP!
+        _ = try sess_ref.prefill(seq_buf[0..80]);
+        _ = try sess_mf.prefill(seq_buf[0..80]);
+        try sess_ref.copyFromSessionToBatchSlot(0, &sess_ref);
+        try sess_mf.copyFromSessionToBatchSlot(0, &sess_mf);
+        const h_ref = try sess_ref.decodeBatchStepGreedy(&.{0}, &.{seq_buf[80]});
+        const h_ref_tok = h_ref[0];
+        const h_mf = try sess_mf.decodeBatchStepGreedy(&.{0}, &.{seq_buf[80]});
+        try testing.expectEqual(h_ref_tok, h_mf[0]);
+        sess_ref.releaseBatchSlot(0);
+        sess_mf.releaseBatchSlot(0);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
