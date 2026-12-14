@@ -4,6 +4,7 @@ const core = @import("../core/mod.zig");
 const metal = @import("../metal/mod.zig");
 const qwen38 = @import("../qwen38/mod.zig");
 const config_mod = @import("config.zig");
+const expert_cache_mod = @import("expert_cache.zig");
 const rfrt_io = @import("rfrt_io.zig");
 
 const Device = metal.Device;
@@ -464,8 +465,13 @@ pub const Qwen4MetalWeights = struct {
     engram_rfrt: ?Q4RfrtFile = null,
     engram_host_tables: ?[]const AffineG64HostMatrix = null,
     engram_hash_spec: ?config_mod.EngramHashSpec = null,
+    expert_cache: ?*expert_cache_mod.Qwen4ExpertCache = null,
 
     pub fn deinit(self: *Qwen4MetalWeights) void {
+        if (self.expert_cache) |ec| {
+            ec.deinit();
+            self.allocator.destroy(ec);
+        }
         if (self.engram_mmap) |*m| m.deinit();
         if (self.engram_rfrt) |*f| f.deinit();
         if (self.vision) |*v| v.deinit();
@@ -618,6 +624,7 @@ pub const Qwen4MetalWeights = struct {
     pub const LoadOptions = struct {
         load_vision: bool = true,
         cpu_embed: bool = false,
+        expert_slots: ?usize = null,
     };
 
     /// Loads a `qwen4-moe` HINT8-PC (or hybrid HINT4L MoE) `.rfrt` checkpoint directly into Metal unified memory using
@@ -745,6 +752,72 @@ pub const Qwen4MetalWeights = struct {
                 };
             }
 
+            const ExpertSliceMeta = struct {
+                w_off: u64,
+                s_off: u64,
+                w_stride: usize,
+                s_stride: usize,
+                w_ptr: [*]u8,
+                s_ptr: [*]u8,
+            };
+
+            fn queueExpertMatrixPartial(
+                self: *@This(),
+                prefix: []const u8,
+                is_h4l: bool,
+                full_experts: usize,
+                resident_experts: usize,
+                rows_per_expert: usize,
+                cols: usize,
+                out_meta: *ExpertSliceMeta,
+            ) !MetalHint8Weight {
+                var nb: [128]u8 = undefined;
+                const w_dtype: rfrt_io.Q4DType = if (is_h4l) .u4_nf4 else .i8;
+                const we = try self.file.require(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable);
+                if (we.dtype != w_dtype) return error.TensorDTypeMismatch;
+                if (we.byte_len % full_experts != 0) return error.TensorShapeMismatch;
+                const w_stride: usize = @intCast(we.byte_len / full_experts);
+
+                const se = try self.file.require(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable);
+                if (se.dtype != .f32) return error.TensorDTypeMismatch;
+                if (se.byte_len % full_experts != 0) return error.TensorShapeMismatch;
+                const s_stride: usize = @intCast(se.byte_len / full_experts);
+
+                var w_buf = try self.dev.allocShared(resident_experts * w_stride);
+                errdefer w_buf.deinit();
+                const w_slice = try w_buf.asBytesMut();
+                try self.jobs.append(self.alloc, .{
+                    .file_offset = we.data_offset,
+                    .dst_ptr = w_slice.ptr,
+                    .byte_len = w_slice.len,
+                });
+
+                var s_buf = try self.dev.allocShared(resident_experts * s_stride);
+                errdefer s_buf.deinit();
+                const s_slice = try s_buf.asBytesMut();
+                try self.jobs.append(self.alloc, .{
+                    .file_offset = se.data_offset,
+                    .dst_ptr = s_slice.ptr,
+                    .byte_len = s_slice.len,
+                });
+
+                out_meta.* = .{
+                    .w_off = we.data_offset,
+                    .s_off = se.data_offset,
+                    .w_stride = w_stride,
+                    .s_stride = s_stride,
+                    .w_ptr = w_slice.ptr,
+                    .s_ptr = s_slice.ptr,
+                };
+                return .{
+                    .num_experts = resident_experts,
+                    .rows_per_expert = rows_per_expert,
+                    .cols = cols,
+                    .weight = w_buf,
+                    .scales = s_buf,
+                };
+            }
+
             fn queueHint8Padded(self: *@This(), prefix: []const u8, logical_rows: usize, padded_rows: usize, cols: usize) !MetalHint8Weight {
                 if (padded_rows == logical_rows) {
                     return self.queueHint8(prefix, 1, logical_rows, cols);
@@ -857,7 +930,14 @@ pub const Qwen4MetalWeights = struct {
                 };
             }
 
-            fn queueLayer(self: *@This(), prefix: []const u8, c: *const Qwen4Config, lt: config_mod.LayerType) !MetalLayerWeights {
+            fn queueLayer(
+                self: *@This(),
+                prefix: []const u8,
+                c: *const Qwen4Config,
+                lt: config_mod.LayerType,
+                eff_slots: ?usize,
+                out_cache_off: ?*expert_cache_mod.LayerFileOffsets,
+            ) !MetalLayerWeights {
                 var nb: [128]u8 = undefined;
                 const d = c.hidden_size;
                 var attn_hc = try self.queueHc(std.fmt.bufPrint(&nb, "{s}.attn_hc", .{prefix}) catch unreachable, c, true);
@@ -939,21 +1019,52 @@ pub const Qwen4MetalWeights = struct {
                 const is_h4l = self.file.header.hasMoeHint4l();
                 var gate = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.moe.gate", .{prefix}) catch unreachable, .bf16);
                 errdefer gate.deinit();
-                var eg = if (is_h4l)
+                var gm: ExpertSliceMeta = undefined;
+                var um: ExpertSliceMeta = undefined;
+                var dm: ExpertSliceMeta = undefined;
+                var eg = if (eff_slots) |slots|
+                    try self.queueExpertMatrixPartial(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, is_h4l, c.num_experts, slots, c.moe_intermediate_size, d, &gm)
+                else if (is_h4l)
                     try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d)
                 else
                     try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
                 errdefer eg.deinit();
-                var eu = if (is_h4l)
+                var eu = if (eff_slots) |slots|
+                    try self.queueExpertMatrixPartial(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, is_h4l, c.num_experts, slots, c.moe_intermediate_size, d, &um)
+                else if (is_h4l)
                     try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d)
                 else
                     try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
                 errdefer eu.deinit();
-                var ed = if (is_h4l)
+                var ed = if (eff_slots) |slots|
+                    try self.queueExpertMatrixPartial(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, is_h4l, c.num_experts, slots, d, c.moe_intermediate_size, &dm)
+                else if (is_h4l)
                     try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size)
                 else
                     try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
                 errdefer ed.deinit();
+                if (eff_slots != null) {
+                    if (out_cache_off) |co| {
+                        co.* = .{
+                            .gate_w_off = gm.w_off,
+                            .gate_s_off = gm.s_off,
+                            .up_w_off = um.w_off,
+                            .up_s_off = um.s_off,
+                            .down_w_off = dm.w_off,
+                            .down_s_off = dm.s_off,
+                            .gu_w_stride = gm.w_stride,
+                            .gu_s_stride = gm.s_stride,
+                            .down_w_stride = dm.w_stride,
+                            .down_s_stride = dm.s_stride,
+                            .gate_w_ptr = gm.w_ptr,
+                            .gate_s_ptr = gm.s_ptr,
+                            .up_w_ptr = um.w_ptr,
+                            .up_s_ptr = um.s_ptr,
+                            .down_w_ptr = dm.w_ptr,
+                            .down_s_ptr = dm.s_ptr,
+                        };
+                    }
+                }
 
                 var sp0: [128]u8 = undefined;
                 var sp1: [128]u8 = undefined;
@@ -995,6 +1106,16 @@ pub const Qwen4MetalWeights = struct {
             embed = try loader.queueAffine("embed_tokens", cfg.vocab_size, cfg.hidden_size);
         }
 
+        const eff_slots: ?usize = if (opts.expert_slots) |s| blk: {
+            if (s == 0 or s >= cfg.num_experts) break :blk null;
+            break :blk @max(s, cfg.num_experts_per_tok);
+        } else null;
+        const cache_offsets: ?[]expert_cache_mod.LayerFileOffsets = if (eff_slots != null)
+            try allocator.alloc(expert_cache_mod.LayerFileOffsets, cfg.num_hidden_layers)
+        else
+            null;
+        defer if (cache_offsets) |co| allocator.free(co);
+
         const layers = try allocator.alloc(MetalLayerWeights, cfg.num_hidden_layers);
         var built: usize = 0;
         errdefer {
@@ -1004,7 +1125,13 @@ pub const Qwen4MetalWeights = struct {
         var pfx_buf: [32]u8 = undefined;
         for (0..cfg.num_hidden_layers) |li| {
             const pfx = std.fmt.bufPrint(&pfx_buf, "L{d}", .{li}) catch unreachable;
-            layers[li] = try loader.queueLayer(pfx, &cfg, cfg.layer_types[li]);
+            layers[li] = try loader.queueLayer(
+                pfx,
+                &cfg,
+                cfg.layer_types[li],
+                eff_slots,
+                if (cache_offsets) |co| &co[li] else null,
+            );
             built += 1;
         }
 
@@ -1053,7 +1180,7 @@ pub const Qwen4MetalWeights = struct {
             errdefer fe.deinit();
             var fh = try loader.queueHint8("mtp.fc_hid", 1, cfg.hidden_size, cfg.hidden_size);
             errdefer fh.deinit();
-            var ml = try loader.queueLayer("mtp.L0", &cfg, .full_attention);
+            var ml = try loader.queueLayer("mtp.L0", &cfg, .full_attention, null, null);
             errdefer ml.deinit();
             const mm = try loader.queueHc("mtp.hc_mixer", &cfg, false);
             mtp = .{
@@ -1169,6 +1296,29 @@ pub const Qwen4MetalWeights = struct {
             engram_mmap = try Qwen4EngramMmap.init(&rfrt);
         }
 
+        // Optional Per-Layer LRU Expert Cache (SSD Streaming)
+        var expert_cache: ?*expert_cache_mod.Qwen4ExpertCache = null;
+        errdefer if (expert_cache) |ec| {
+            ec.deinit();
+            allocator.destroy(ec);
+        };
+        if (eff_slots) |slots| {
+            const ec = try allocator.create(expert_cache_mod.Qwen4ExpertCache);
+            errdefer allocator.destroy(ec);
+            ec.* = try expert_cache_mod.Qwen4ExpertCache.init(
+                allocator,
+                rfrt.file.handle,
+                cfg.num_hidden_layers,
+                cfg.num_experts,
+                slots,
+                rfrt.header.hasMoeHint4l(),
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+                cache_offsets.?,
+            );
+            expert_cache = ec;
+        }
+
         return .{
             .allocator = allocator,
             .config = cfg,
@@ -1186,6 +1336,7 @@ pub const Qwen4MetalWeights = struct {
                 break :blk null;
             },
             .engram_hash_spec = if (cfg.has_ple) config_mod.EngramHashSpec.init(&cfg, 0) else null,
+            .expert_cache = expert_cache,
         };
     }
 };

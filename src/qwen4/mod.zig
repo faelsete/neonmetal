@@ -3,6 +3,7 @@ pub const cpu_oracle = @import("cpu_oracle.zig");
 pub const rfrt_io = @import("rfrt_io.zig");
 pub const convert = @import("convert.zig");
 pub const metal_kernels = @import("metal_kernels.zig");
+pub const expert_cache = @import("expert_cache.zig");
 pub const metal_weights = @import("metal_weights.zig");
 pub const session = @import("session.zig");
 

@@ -1044,9 +1044,13 @@ pub const Qwen4MetalSession = struct {
         const moe_rot_rows: usize = (if (qwen4_kernels.has_nax and has_w8a8) @min(max_batch, @as(usize, 8)) else max_batch) * cfg.num_experts_per_tok;
         const sh_rot_rows: usize = if (qwen4_kernels.has_nax and has_w8a8) @min(max_batch, @as(usize, 8)) else max_batch;
 
+        const use_expert_cache = weights.expert_cache != null;
         var moe_router_logits = try device.allocPrivate(max_batch * cfg.num_experts * @sizeOf(f32));
         errdefer moe_router_logits.deinit();
-        var moe_topk_idx = try device.allocPrivate(max_pairs * @sizeOf(u32));
+        var moe_topk_idx = if (use_expert_cache)
+            try device.allocShared(max_pairs * @sizeOf(u32))
+        else
+            try device.allocPrivate(max_pairs * @sizeOf(u32));
         errdefer moe_topk_idx.deinit();
         var moe_topk_w = try device.allocPrivate(max_pairs * @sizeOf(f32));
         errdefer moe_topk_w.deinit();
@@ -1067,7 +1071,10 @@ pub const Qwen4MetalSession = struct {
         var moe_sh_act_scales = try device.allocPrivate(max_batch * @sizeOf(f32));
         errdefer moe_sh_act_scales.deinit();
         const exp_off_len = @max(metal_kernels.Qwen4KernelLib.moeExpOffsetsMinU32s(cfg.num_experts), @max(@as(usize, 160), 1 + 8 * cfg.num_experts_per_tok));
-        var moe_exp_offsets = try device.allocPrivate(exp_off_len * @sizeOf(u32));
+        var moe_exp_offsets = if (use_expert_cache)
+            try device.allocShared(exp_off_len * @sizeOf(u32))
+        else
+            try device.allocPrivate(exp_off_len * @sizeOf(u32));
         errdefer moe_exp_offsets.deinit();
         const max_moe_tiles = (max_pairs / 32) + cfg.num_experts + 1;
         var moe_worklist = try device.allocPrivate(max_moe_tiles * 2 * @sizeOf(u32));
@@ -7661,6 +7668,15 @@ pub const Qwen4MetalSession = struct {
         seq_len: usize,
         use_f16_hyper: bool,
     ) MetalError!void {
+        if (self.weights.expert_cache) |ec| {
+            const base = @intFromPtr(self.weights.layers.ptr);
+            const cur = @intFromPtr(lw);
+            const end = base + self.weights.layers.len * @sizeOf(MetalLayerWeights);
+            if (cur >= base and cur < end) {
+                const li = (cur - base) / @sizeOf(MetalLayerWeights);
+                return self.encodeMoeSublayerCached(enc, lw, li, ec, seq_len, use_f16_hyper);
+            }
+        }
         const cfg = &self.weights.config;
         const d = cfg.hidden_size;
         const hc = cfg.hc_count;
@@ -8421,5 +8437,775 @@ pub const Qwen4MetalSession = struct {
             );
         }
         enc.memoryBarrier();
+    }
+
+    fn flushEncAndWait(self: *Qwen4MetalSession, enc: *ComputeEncoder, label: []const u8) MetalError!void {
+        const cmd = enc.cmd;
+        const is_concurrent = enc.is_concurrent;
+        enc.end();
+        _ = try cmd.commitAndWait(null, label);
+        cmd.deinit();
+        cmd.* = try self.device.beginCommandBuffer();
+        enc.* = if (is_concurrent)
+            try cmd.beginComputeEncoderConcurrent()
+        else
+            try cmd.beginComputeEncoder();
+    }
+
+    fn encodeMoeSublayerCached(
+        self: *Qwen4MetalSession,
+        enc: *ComputeEncoder,
+        lw: *const MetalLayerWeights,
+        layer_idx: usize,
+        ec: *@import("expert_cache.zig").Qwen4ExpertCache,
+        seq_len: usize,
+        use_f16_hyper: bool,
+    ) MetalError!void {
+        const cfg = &self.weights.config;
+        const d = cfg.hidden_size;
+        const hc = cfg.hc_count;
+        const top_k = cfg.num_experts_per_tok;
+        const eff_e = ec.num_slots;
+
+        try self.encodeHcForward(enc, &lw.mlp_hc, seq_len, use_f16_hyper);
+        const mw = &lw.moe;
+
+        if (seq_len == 1) {
+            try self.int8_kernels.encodeRotateHint8B256(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), 1, d, HINT8_SEED);
+            try self.qwen4_kernels.encodeMoeRouterProjOnly(
+                enc,
+                BufferSlice.whole(&self.mixed_buf),
+                BufferSlice.whole(&mw.router_gate),
+                BufferSlice.whole(&mw.shared_expert_gate),
+                BufferSlice.whole(&self.moe_router_logits),
+                BufferSlice.whole(&self.moe_sh_gate),
+                1,
+                d,
+                cfg.num_experts,
+                top_k,
+            );
+            enc.memoryBarrier();
+
+            try self.qwen4_kernels.encodeMoeRouterTopkOnly(
+                enc,
+                BufferSlice.whole(&self.moe_router_logits),
+                BufferSlice.whole(&self.moe_topk_idx),
+                BufferSlice.whole(&self.moe_topk_w),
+                1,
+                d,
+                cfg.num_experts,
+                top_k,
+            );
+            try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
+                enc,
+                BufferSlice.whole(&self.x_rot_buf),
+                mw.shared_gate_up_bank.sliceWeightSlice(0),
+                mw.shared_gate_up_bank.sliceScaleSlice(0),
+                mw.shared_gate_up_bank.sliceWeightSlice(1),
+                mw.shared_gate_up_bank.sliceScaleSlice(1),
+                BufferSlice.whole(&self.moe_sh_act),
+                1,
+                cfg.shared_expert_intermediate_size,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeRotateHint8B256(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act),
+                BufferSlice.whole(&self.moe_sh_act_rot),
+                1,
+                cfg.shared_expert_intermediate_size,
+                HINT8_SEED,
+            );
+
+            try self.flushEncAndWait(enc, "qwen4_moe_cache_m1");
+            const topk_u32 = (self.moe_topk_idx.asSliceMut(u32) catch return error.InvalidBufferBinding)[0..top_k];
+            ec.ensureResidentAndRemap(layer_idx, topk_u32) catch return error.CommandExecutionFailed;
+
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGateUpSiluH4l(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    1,
+                    d,
+                    cfg.moe_intermediate_size,
+                    top_k,
+                    eff_e,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGateUpSiluH8(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    1,
+                    d,
+                    cfg.moe_intermediate_size,
+                    top_k,
+                    eff_e,
+                );
+            }
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeRotateHint8B256(
+                enc,
+                BufferSlice.whole(&self.moe_act),
+                BufferSlice.whole(&self.moe_act_rot),
+                top_k,
+                cfg.moe_intermediate_size,
+                HINT8_SEED,
+            );
+            enc.memoryBarrier();
+
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeDownInjectH4l(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    top_k,
+                    eff_e,
+                    hc,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeDownInjectH8(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    top_k,
+                    eff_e,
+                    hc,
+                );
+            }
+            enc.memoryBarrier();
+            return;
+        }
+
+        if (seq_len <= 8 and seq_len * top_k <= 64 and seq_len * top_k <= eff_e) {
+            try self.int8_kernels.encodeRotateHint8B256(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), seq_len, d, HINT8_SEED);
+            try self.qwen4_kernels.encodeMoeRouterProjOnly(
+                enc,
+                BufferSlice.whole(&self.mixed_buf),
+                BufferSlice.whole(&mw.router_gate),
+                BufferSlice.whole(&mw.shared_expert_gate),
+                BufferSlice.whole(&self.moe_router_logits),
+                BufferSlice.whole(&self.moe_sh_gate),
+                seq_len,
+                d,
+                cfg.num_experts,
+                top_k,
+            );
+            enc.memoryBarrier();
+
+            try self.qwen4_kernels.encodeMoeRouterTopkDedupSmallMOnly(
+                enc,
+                BufferSlice.whole(&self.moe_router_logits),
+                BufferSlice.whole(&self.moe_topk_idx),
+                BufferSlice.whole(&self.moe_topk_w),
+                BufferSlice.whole(&self.moe_exp_offsets),
+                BufferSlice.whole(&self.moe_sorted_slots),
+                seq_len,
+                cfg.moe_intermediate_size,
+                cfg.num_experts,
+                top_k,
+            );
+            try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
+                enc,
+                BufferSlice.whole(&self.x_rot_buf),
+                mw.shared_gate_up_bank.sliceWeightSlice(0),
+                mw.shared_gate_up_bank.sliceScaleSlice(0),
+                mw.shared_gate_up_bank.sliceWeightSlice(1),
+                mw.shared_gate_up_bank.sliceScaleSlice(1),
+                BufferSlice.whole(&self.moe_sh_act),
+                seq_len,
+                cfg.shared_expert_intermediate_size,
+                d,
+            );
+            enc.memoryBarrier();
+
+            try self.qwen4_kernels.encodeRotateHint8B256F16(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act),
+                BufferSlice.whole(&self.moe_sh_act_rot),
+                seq_len,
+                cfg.shared_expert_intermediate_size,
+                HINT8_SEED,
+            );
+
+            try self.flushEncAndWait(enc, "qwen4_moe_cache_smallm");
+            const meta_u32 = self.moe_exp_offsets.asSliceMut(u32) catch return error.InvalidBufferBinding;
+            const n_uniq: usize = @intCast(meta_u32[0]);
+            ec.ensureResidentAndRemap(layer_idx, meta_u32[1 .. 1 + n_uniq]) catch return error.CommandExecutionFailed;
+
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGateUpSiluDedupH4l(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    top_k,
+                    eff_e,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGateUpSiluDedupH8(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    top_k,
+                    eff_e,
+                );
+            }
+            enc.memoryBarrier();
+
+            try self.qwen4_kernels.encodeRotateHint8B256F16(
+                enc,
+                BufferSlice.whole(&self.moe_act),
+                BufferSlice.whole(&self.moe_act_rot),
+                seq_len * top_k,
+                cfg.moe_intermediate_size,
+                HINT8_SEED,
+            );
+            enc.memoryBarrier();
+
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeDownInjectDedupH4lF16(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    top_k,
+                    eff_e,
+                    hc,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeDownInjectDedupH8F16(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    top_k,
+                    eff_e,
+                    hc,
+                );
+            }
+            enc.memoryBarrier();
+            return;
+        }
+
+        // Prefill MoE (or M*top_k > eff_e): run router + shared expert for all `seq_len` tokens,
+        // then sub-batch routed experts into chunks whose unique expert count fits in `eff_e`.
+        const use_nax = self.qwen4_kernels.has_nax and self.int8_kernels.hasW8A8Nax();
+        if (use_nax) {
+            try self.int8_kernels.encodeFwhtQuantizeI8Pc(
+                enc,
+                BufferSlice.whole(&self.mixed_buf),
+                BufferSlice.whole(&self.x_i8_buf),
+                BufferSlice.whole(&self.x_scales_buf),
+                seq_len,
+                d,
+                HINT8_SEED,
+            );
+            try self.qwen4_kernels.encodeMoeRouter(
+                enc,
+                BufferSlice.whole(&self.mixed_buf),
+                BufferSlice.whole(&mw.router_gate),
+                BufferSlice.whole(&mw.shared_expert_gate),
+                BufferSlice.whole(&self.moe_router_logits),
+                BufferSlice.whole(&self.moe_topk_idx),
+                BufferSlice.whole(&self.moe_topk_w),
+                BufferSlice.whole(&self.moe_sh_gate),
+                seq_len,
+                d,
+                cfg.num_experts,
+                top_k,
+            );
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeMatmulI8W8A8PcStacked4(
+                enc,
+                BufferSlice.whole(&self.x_i8_buf),
+                BufferSlice.whole(&self.x_scales_buf),
+                mw.shared_gate_up_bank.weightsSlice(),
+                mw.shared_gate_up_bank.scalesSlice(),
+                BufferSlice.whole(&self.moe_sh_act),
+                BufferSlice.whole(&self.moe_sh_up_tmp),
+                null,
+                null,
+                seq_len,
+                d,
+                mw.shared_gate_up_bank.num_slices,
+                mw.shared_gate_up_bank.slice_rows,
+                mw.shared_gate_up_bank.scale_elem_offsets,
+                false,
+            );
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeSiluMulFwhtI8Pc(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act),
+                BufferSlice.whole(&self.moe_sh_up_tmp),
+                BufferSlice.whole(&self.moe_sh_act_i8),
+                BufferSlice.whole(&self.moe_sh_act_scales),
+                seq_len,
+                cfg.shared_expert_intermediate_size,
+                HINT8_SEED,
+            );
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeMatmulI8W8A8Pc(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act_i8),
+                BufferSlice.whole(&self.moe_sh_act_scales),
+                mw.shared_down.weightsSlice(),
+                mw.shared_down.scalesSlice(),
+                null,
+                BufferSlice.whole(&self.moe_sh_down),
+                seq_len,
+                d,
+                cfg.shared_expert_intermediate_size,
+            );
+        } else {
+            try self.int8_kernels.encodeRotateHint8B256(enc, BufferSlice.whole(&self.mixed_buf), BufferSlice.whole(&self.x_rot_buf), seq_len, d, HINT8_SEED);
+            try self.qwen4_kernels.encodeMoeRouter(
+                enc,
+                BufferSlice.whole(&self.mixed_buf),
+                BufferSlice.whole(&mw.router_gate),
+                BufferSlice.whole(&mw.shared_expert_gate),
+                BufferSlice.whole(&self.moe_router_logits),
+                BufferSlice.whole(&self.moe_topk_idx),
+                BufferSlice.whole(&self.moe_topk_w),
+                BufferSlice.whole(&self.moe_sh_gate),
+                seq_len,
+                d,
+                cfg.num_experts,
+                top_k,
+            );
+            enc.memoryBarrier();
+
+            var sh_off: usize = 0;
+            while (sh_off < seq_len) : (sh_off += 8) {
+                const chunk = @min(@as(usize, 8), seq_len - sh_off);
+                try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
+                    enc,
+                    BufferSlice.at(&self.x_rot_buf, @intCast(sh_off * d * @sizeOf(f32))),
+                    mw.shared_gate_up_bank.sliceWeightSlice(0),
+                    mw.shared_gate_up_bank.sliceScaleSlice(0),
+                    mw.shared_gate_up_bank.sliceWeightSlice(1),
+                    mw.shared_gate_up_bank.sliceScaleSlice(1),
+                    BufferSlice.at(&self.moe_sh_act, @intCast(sh_off * cfg.shared_expert_intermediate_size * @sizeOf(f32))),
+                    chunk,
+                    cfg.shared_expert_intermediate_size,
+                    d,
+                );
+            }
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeRotateHint8B256(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act),
+                BufferSlice.whole(&self.moe_sh_act_rot),
+                seq_len,
+                cfg.shared_expert_intermediate_size,
+                HINT8_SEED,
+            );
+            enc.memoryBarrier();
+
+            try self.int8_kernels.encodeGemvHint8PcPreRotated(
+                enc,
+                BufferSlice.whole(&self.moe_sh_act_rot),
+                mw.shared_down.weightsSlice(),
+                mw.shared_down.scalesSlice(),
+                null,
+                BufferSlice.whole(&self.moe_sh_down),
+                seq_len,
+                d,
+                cfg.shared_expert_intermediate_size,
+            );
+        }
+
+        try self.flushEncAndWait(enc, "qwen4_moe_cache_prefill_router");
+        const topk_all = (self.moe_topk_idx.asSliceMut(u32) catch return error.InvalidBufferBinding)[0 .. seq_len * top_k];
+        const hyper_elem_bytes: usize = if (use_f16_hyper) @sizeOf(f16) else @sizeOf(f32);
+        const hyper_row_bytes: usize = hc * d * hyper_elem_bytes;
+        const use_fused_moe_gu_fwht = !mw.is_hint4l and cfg.moe_intermediate_size == 512 and
+            self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null;
+
+        var tok_off: usize = 0;
+        while (tok_off < seq_len) {
+            var seen: [8]u64 = @splat(0);
+            var uniq_cnt: usize = 0;
+            var chunk_m: usize = 0;
+            while (tok_off + chunk_m < seq_len) {
+                const base_idx = (tok_off + chunk_m) * top_k;
+                var added: usize = 0;
+                var tmp_seen = seen;
+                for (topk_all[base_idx .. base_idx + top_k]) |raw_e| {
+                    const word: usize = @intCast(raw_e >> 6);
+                    const bit = @as(u64, 1) << @intCast(raw_e & 63);
+                    if ((tmp_seen[word] & bit) == 0) {
+                        tmp_seen[word] |= bit;
+                        added += 1;
+                    }
+                }
+                if (chunk_m > 0 and uniq_cnt + added > eff_e) break;
+                seen = tmp_seen;
+                uniq_cnt += added;
+                chunk_m += 1;
+            }
+
+            const chunk_topk = topk_all[tok_off * top_k .. (tok_off + chunk_m) * top_k];
+            ec.ensureResidentAndRemap(layer_idx, chunk_topk) catch return error.CommandExecutionFailed;
+
+            const topk_slice = BufferSlice.at(&self.moe_topk_idx, @intCast(tok_off * top_k * @sizeOf(u32)));
+            const topk_w_slice = BufferSlice.at(&self.moe_topk_w, @intCast(tok_off * top_k * @sizeOf(f32)));
+            const sh_down_slice = BufferSlice.at(&self.moe_sh_down, @intCast(tok_off * d * @sizeOf(f32)));
+            const sh_gate_slice = BufferSlice.at(&self.moe_sh_gate, @intCast(tok_off * @sizeOf(f32)));
+            const hc_inject_slice = BufferSlice.at(&self.hc_inject, @intCast(tok_off * hc * @sizeOf(f32)));
+            const hyper_slice = BufferSlice.at(&self.hyper_buf, @intCast(tok_off * hyper_row_bytes));
+
+            if (use_nax) {
+                try self.qwen4_kernels.encodeMoeBucketSortWithIndirect(
+                    enc,
+                    topk_slice,
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_slot_to_sorted),
+                    BufferSlice.whole(&self.moe_worklist),
+                    chunk_m,
+                    d,
+                    cfg.moe_intermediate_size,
+                    eff_e,
+                    top_k,
+                );
+                enc.memoryBarrier();
+
+                try self.qwen4_kernels.encodeMoeGatherXI8(
+                    enc,
+                    BufferSlice.at(&self.x_i8_buf, @intCast(tok_off * d)),
+                    BufferSlice.at(&self.x_scales_buf, @intCast(tok_off * @sizeOf(f32))),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_sorted_x_i8),
+                    BufferSlice.whole(&self.moe_sorted_x_scales),
+                    chunk_m,
+                    d,
+                    top_k,
+                    eff_e,
+                );
+                enc.memoryBarrier();
+
+                if (use_fused_moe_gu_fwht) {
+                    try self.qwen4_kernels.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(
+                        enc,
+                        BufferSlice.whole(&self.moe_sorted_x_i8),
+                        BufferSlice.whole(&self.moe_sorted_x_scales),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_worklist),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_sorted_act_i8),
+                        BufferSlice.whole(&self.moe_sorted_act_scales),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                } else if (mw.is_hint4l) {
+                    try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW4A8NaxIndirect(
+                        enc,
+                        BufferSlice.whole(&self.moe_sorted_x_i8),
+                        BufferSlice.whole(&self.moe_sorted_x_scales),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_worklist),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW8A8NaxIndirect(
+                        enc,
+                        BufferSlice.whole(&self.moe_sorted_x_i8),
+                        BufferSlice.whole(&self.moe_sorted_x_scales),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_worklist),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                }
+                enc.memoryBarrier();
+
+                if (!use_fused_moe_gu_fwht) {
+                    try self.int8_kernels.encodeFwhtQuantizeI8Pc(
+                        enc,
+                        BufferSlice.whole(&self.moe_act),
+                        BufferSlice.whole(&self.moe_sorted_act_i8),
+                        BufferSlice.whole(&self.moe_sorted_act_scales),
+                        chunk_m * top_k,
+                        cfg.moe_intermediate_size,
+                        HINT8_SEED,
+                    );
+                    enc.memoryBarrier();
+                }
+
+                if (mw.is_hint4l) {
+                    try self.qwen4_kernels.encodeMoeGroupedDownW4A8NaxIndirect(
+                        enc,
+                        BufferSlice.whole(&self.moe_sorted_act_i8),
+                        BufferSlice.whole(&self.moe_sorted_act_scales),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_worklist),
+                        mw.experts_down.weightsSlice(),
+                        mw.experts_down.scalesSlice(),
+                        BufferSlice.whole(&self.moe_sorted_down),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeMoeGroupedDownW8A8NaxIndirect(
+                        enc,
+                        BufferSlice.whole(&self.moe_sorted_act_i8),
+                        BufferSlice.whole(&self.moe_sorted_act_scales),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_worklist),
+                        mw.experts_down.weightsSlice(),
+                        mw.experts_down.scalesSlice(),
+                        BufferSlice.whole(&self.moe_sorted_down),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                }
+                enc.memoryBarrier();
+            } else {
+                try self.qwen4_kernels.encodeMoeBucketSort(
+                    enc,
+                    topk_slice,
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_slot_to_sorted),
+                    BufferSlice.whole(&self.moe_worklist),
+                    chunk_m,
+                    eff_e,
+                    top_k,
+                );
+                enc.memoryBarrier();
+
+                const x_rot_slice = BufferSlice.at(&self.x_rot_buf, @intCast(tok_off * d * @sizeOf(f32)));
+                if (mw.is_hint4l) {
+                    try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH4lFallback(
+                        enc,
+                        x_rot_slice,
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_sorted_slots),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH8Fallback(
+                        enc,
+                        x_rot_slice,
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        BufferSlice.whole(&self.moe_sorted_slots),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                }
+                enc.memoryBarrier();
+
+                try self.int8_kernels.encodeRotateHint8B256(
+                    enc,
+                    BufferSlice.whole(&self.moe_act),
+                    BufferSlice.whole(&self.moe_act_rot),
+                    chunk_m * top_k,
+                    cfg.moe_intermediate_size,
+                    HINT8_SEED,
+                );
+                enc.memoryBarrier();
+
+                if (mw.is_hint4l) {
+                    try self.qwen4_kernels.encodeMoeGroupedDownH4lFallback(
+                        enc,
+                        BufferSlice.whole(&self.moe_act_rot),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        mw.experts_down.weightsSlice(),
+                        mw.experts_down.scalesSlice(),
+                        BufferSlice.whole(&self.moe_sorted_down),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeMoeGroupedDownH8Fallback(
+                        enc,
+                        BufferSlice.whole(&self.moe_act_rot),
+                        BufferSlice.whole(&self.moe_exp_offsets),
+                        mw.experts_down.weightsSlice(),
+                        mw.experts_down.scalesSlice(),
+                        BufferSlice.whole(&self.moe_sorted_down),
+                        chunk_m,
+                        d,
+                        cfg.moe_intermediate_size,
+                        top_k,
+                        eff_e,
+                    );
+                }
+                enc.memoryBarrier();
+            }
+
+            if (use_f16_hyper) {
+                try self.qwen4_kernels.encodeMoeGatherReduceHcInjectF16Hyper(
+                    enc,
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    BufferSlice.whole(&self.moe_slot_to_sorted),
+                    topk_w_slice,
+                    sh_down_slice,
+                    sh_gate_slice,
+                    hc_inject_slice,
+                    hyper_slice,
+                    chunk_m,
+                    d,
+                    top_k,
+                    hc,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGatherReduceHcInjectF16(
+                    enc,
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    BufferSlice.whole(&self.moe_slot_to_sorted),
+                    topk_w_slice,
+                    sh_down_slice,
+                    sh_gate_slice,
+                    hc_inject_slice,
+                    hyper_slice,
+                    chunk_m,
+                    d,
+                    top_k,
+                    hc,
+                );
+            }
+            enc.memoryBarrier();
+
+            tok_off += chunk_m;
+            if (tok_off < seq_len) {
+                try self.flushEncAndWait(enc, "qwen4_moe_cache_prefill_chunk");
+            }
+        }
     }
 };

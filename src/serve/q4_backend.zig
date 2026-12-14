@@ -537,6 +537,7 @@ pub const Qwen4ServeConfig = struct {
     use_wy64_prefill: bool = true,
     load_vision: bool = true,
     cpu_embed: bool = false,
+    expert_slots: ?usize = null,
     initial_kv_cap: ?usize = null,
 };
 
@@ -937,7 +938,7 @@ pub const Qwen4ServeEngine = struct {
             dir,
             io,
             rfrt_path,
-            .{ .load_vision = cfg.load_vision, .cpu_embed = cfg.cpu_embed },
+            .{ .load_vision = cfg.load_vision, .cpu_embed = cfg.cpu_embed, .expert_slots = cfg.expert_slots },
         );
         errdefer weights.deinit();
 

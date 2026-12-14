@@ -112,6 +112,7 @@ pub const ServeOpts = struct {
     initial_kv_cap: ?usize = null,
     load_vision: bool = true,
     cpu_embed: bool = false,
+    expert_slots: ?usize = null,
     prefill_chunk_tokens: usize = 512,
     prefill_chunk_explicit: bool = false,
     prefix_cache_entries: usize = 16,
@@ -281,6 +282,7 @@ pub const GenerateQwen4Opts = struct {
     initial_kv_cap: ?usize = null,
     load_vision: bool = true,
     cpu_embed: bool = false,
+    expert_slots: ?usize = null,
     prefill_chunk: usize = serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_quant: metal.KvPrecision = .i8,
     draft_mode: qwen38.DraftMode = .cascade,
@@ -589,6 +591,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.load_vision = false;
             } else if (std.mem.eql(u8, flag, "--cpu-embed")) {
                 opts.cpu_embed = true;
+            } else if (std.mem.eql(u8, flag, "--expert-slots")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.expert_slots = val;
             } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
                 const raw = try nextValue(args, &i);
                 opts.prefill_chunk_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -1122,6 +1129,11 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.load_vision = false;
             } else if (std.mem.eql(u8, flag, "--cpu-embed")) {
                 opts.cpu_embed = true;
+            } else if (std.mem.eql(u8, flag, "--expert-slots")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.expert_slots = val;
             } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
@@ -2985,6 +2997,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .initial_kv_cap = opts.initial_kv_cap,
         .load_vision = opts.load_vision,
         .cpu_embed = opts.cpu_embed,
+        .expert_slots = opts.expert_slots,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
@@ -3128,7 +3141,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         Io.Dir.cwd(),
         io,
         opts.model_path,
-        .{ .load_vision = opts.load_vision, .cpu_embed = opts.cpu_embed },
+        .{ .load_vision = opts.load_vision, .cpu_embed = opts.cpu_embed, .expert_slots = opts.expert_slots },
     ) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
@@ -3759,6 +3772,12 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
                 opts.kv_quant.name(),
             },
         );
+        if (weights.expert_cache) |ec| {
+            try out.print(
+                "[expert cache] slots={d}/{d} | hits={d} misses={d} | hit_rate={d:.2}%\n",
+                .{ ec.num_slots, ec.num_experts, ec.hits, ec.misses, ec.hitRate() * 100.0 },
+            );
+        }
     }
     try out.flush();
 }
