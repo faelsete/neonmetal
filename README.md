@@ -6,6 +6,8 @@
 [![Context 256K+](https://img.shields.io/badge/Context-256K%2B_on_24GB_UMA-30d158?style=flat-square)](#mflash-metal--persistent-ssd-kv-cache)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-0969da?style=flat-square)](LICENSE)
 
+![NeonMetal vs llama.cpp Q8_0 on M5 24GB](assets/neonmetal-demo.gif)
+
 > [!WARNING]
 > **BETA / Experimental Software**
 >
