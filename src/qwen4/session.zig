@@ -695,6 +695,8 @@ pub const Qwen4MetalSession = struct {
     max_batch: usize,
     tok_bufs: [2]Buffer, // double-buffered [max_batch] u32 shared for async pipelined prefill
     tok_buf_idx: u1 = 0,
+    cpu_embed_stage_bufs: ?[2]Buffer = null, // double-buffered [max_batch, D] f32 shared when `--cpu-embed` is enabled
+    mtp_cpu_embed_stage_buf: ?Buffer = null, // [max_batch, D] f32 shared for MTP when `--cpu-embed` is enabled
     in_flight_prefill_cmd: ?metal.CommandBuffer = null,
     hyper_buf: Buffer, // [max_batch, hc_dim] f32
     hc_normed: Buffer, // [max_batch, hc_dim] f32
@@ -876,6 +878,23 @@ pub const Qwen4MetalSession = struct {
         var tok_buf1 = try device.allocShared(max_batch * @sizeOf(u32));
         errdefer tok_buf1.deinit();
         const tok_bufs: [2]Buffer = .{ tok_buf0, tok_buf1 };
+        var cpu_embed_stage_bufs: ?[2]Buffer = null;
+        errdefer if (cpu_embed_stage_bufs) |*bs| {
+            bs[1].deinit();
+            bs[0].deinit();
+        };
+        var mtp_cpu_embed_stage_buf: ?Buffer = null;
+        errdefer if (mtp_cpu_embed_stage_buf) |*b| b.deinit();
+        if (weights.cpu_embed != null) {
+            var s0 = try device.allocShared(max_batch * d * @sizeOf(f32));
+            errdefer s0.deinit();
+            var s1 = try device.allocShared(max_batch * d * @sizeOf(f32));
+            errdefer s1.deinit();
+            cpu_embed_stage_bufs = .{ s0, s1 };
+            if (weights.mtp != null) {
+                mtp_cpu_embed_stage_buf = try device.allocShared(max_batch * d * @sizeOf(f32));
+            }
+        }
         var hyper_buf = try device.allocPrivate(max_batch * hc_dim * @sizeOf(f32));
         errdefer hyper_buf.deinit();
         var hc_normed = try device.allocPrivate(max_batch * hc_dim * @sizeOf(f32));
@@ -1126,6 +1145,8 @@ pub const Qwen4MetalSession = struct {
             .final_hyper_f32 = final_hyper_f32,
             .max_batch = max_batch,
             .tok_bufs = tok_bufs,
+            .cpu_embed_stage_bufs = cpu_embed_stage_bufs,
+            .mtp_cpu_embed_stage_buf = mtp_cpu_embed_stage_buf,
             .hyper_buf = hyper_buf,
             .hc_normed = hc_normed,
             .hc_down = hc_down,
@@ -1297,6 +1318,11 @@ pub const Qwen4MetalSession = struct {
         self.hc_down.deinit();
         self.hc_normed.deinit();
         self.hyper_buf.deinit();
+        if (self.mtp_cpu_embed_stage_buf) |*b| b.deinit();
+        if (self.cpu_embed_stage_bufs) |*bs| {
+            bs[1].deinit();
+            bs[0].deinit();
+        }
         self.tok_bufs[1].deinit();
         self.tok_bufs[0].deinit();
         self.final_hyper_f32.deinit();
@@ -1337,6 +1363,126 @@ pub const Qwen4MetalSession = struct {
 
     inline fn curTokBuf(self: *Qwen4MetalSession) *Buffer {
         return &self.tok_bufs[self.tok_buf_idx];
+    }
+
+    /// Encodes embedding lookup + HC tiling, transparently using CPU-only mmap (`--cpu-embed`, 0 B GPU VRAM)
+    /// when `self.weights.cpu_embed != null`, or GPU Affine-U8-G64 otherwise.
+    fn encodeEmbedTileAuto(
+        self: *Qwen4MetalSession,
+        enc: *ComputeEncoder,
+        tok_slice: BufferSlice,
+        out_buf: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+        use_f16: bool,
+        for_mtp: bool,
+    ) MetalError!void {
+        if (self.weights.cpu_embed) |*ce| {
+            const stage_buf: *Buffer = if (for_mtp)
+                &self.mtp_cpu_embed_stage_buf.?
+            else
+                &self.cpu_embed_stage_bufs.?[self.tok_buf_idx];
+            const all_toks = tok_slice.buffer.asSliceConst(u32) catch unreachable;
+            const tok_off = tok_slice.offset / @sizeOf(u32);
+            const toks = all_toks[tok_off .. tok_off + seq_len];
+            const dst_f32 = stage_buf.asSliceMut(f32) catch unreachable;
+            ce.dequantizeRows(toks, dst_f32[0 .. seq_len * d]);
+            if (use_f16) {
+                try self.qwen4_kernels.encodeEmbedTileF32F16(enc, BufferSlice.whole(stage_buf), out_buf, seq_len, d, hc_count);
+            } else {
+                try self.qwen4_kernels.encodeEmbedTileF32(enc, BufferSlice.whole(stage_buf), out_buf, seq_len, d, hc_count);
+            }
+            return;
+        }
+        const emb = &self.weights.embed_tokens.?;
+        if (use_f16) {
+            try self.qwen4_kernels.encodeEmbedTileF16(
+                enc,
+                tok_slice,
+                BufferSlice.whole(&emb.weight),
+                BufferSlice.whole(&emb.scales),
+                BufferSlice.whole(&emb.biases),
+                out_buf,
+                seq_len,
+                d,
+                hc_count,
+            );
+        } else {
+            try self.qwen4_kernels.encodeEmbedTile(
+                enc,
+                tok_slice,
+                BufferSlice.whole(&emb.weight),
+                BufferSlice.whole(&emb.scales),
+                BufferSlice.whole(&emb.biases),
+                out_buf,
+                seq_len,
+                d,
+                hc_count,
+            );
+        }
+    }
+
+    fn encodeEmbedTileMultimodalAuto(
+        self: *Qwen4MetalSession,
+        enc: *ComputeEncoder,
+        tok_slice: BufferSlice,
+        img_slots: BufferSlice,
+        img_embeds: BufferSlice,
+        out_buf: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+        use_f16: bool,
+        for_mtp: bool,
+    ) MetalError!void {
+        if (self.weights.cpu_embed) |*ce| {
+            const stage_buf: *Buffer = if (for_mtp)
+                &self.mtp_cpu_embed_stage_buf.?
+            else
+                &self.cpu_embed_stage_bufs.?[self.tok_buf_idx];
+            const all_toks = tok_slice.buffer.asSliceConst(u32) catch unreachable;
+            const tok_off = tok_slice.offset / @sizeOf(u32);
+            const toks = all_toks[tok_off .. tok_off + seq_len];
+            const dst_f32 = stage_buf.asSliceMut(f32) catch unreachable;
+            ce.dequantizeRows(toks, dst_f32[0 .. seq_len * d]);
+            if (use_f16) {
+                try self.qwen4_kernels.encodeEmbedTileMultimodalF32F16(enc, BufferSlice.whole(stage_buf), img_slots, img_embeds, out_buf, seq_len, d, hc_count);
+            } else {
+                try self.qwen4_kernels.encodeEmbedTileMultimodalF32(enc, BufferSlice.whole(stage_buf), img_slots, img_embeds, out_buf, seq_len, d, hc_count);
+            }
+            return;
+        }
+        const emb = &self.weights.embed_tokens.?;
+        if (use_f16) {
+            try self.qwen4_kernels.encodeEmbedTileMultimodalF16(
+                enc,
+                tok_slice,
+                img_slots,
+                img_embeds,
+                BufferSlice.whole(&emb.weight),
+                BufferSlice.whole(&emb.scales),
+                BufferSlice.whole(&emb.biases),
+                out_buf,
+                seq_len,
+                d,
+                hc_count,
+            );
+        } else {
+            try self.qwen4_kernels.encodeEmbedTileMultimodal(
+                enc,
+                tok_slice,
+                img_slots,
+                img_embeds,
+                BufferSlice.whole(&emb.weight),
+                BufferSlice.whole(&emb.scales),
+                BufferSlice.whole(&emb.biases),
+                out_buf,
+                seq_len,
+                d,
+                hc_count,
+            );
+        }
     }
 
     inline fn activeLastHyper(self: *const Qwen4MetalSession) *const Buffer {
@@ -1451,18 +1597,35 @@ pub const Qwen4MetalSession = struct {
 
     /// Returns a zero-VRAM-duplication `TargetSharedRef` sharing Qwen4's Affine-U8-G64 `embed_tokens`
     /// and HINT8-B256 `lm_head` with `DFlash2MetalSession`.
+    fn cpuEmbedDequantThunk(ctx: *const anyopaque, tokens: []const u32, out_f32: []f32) void {
+        const ce: *const @import("rfrt_io.zig").Qwen4CpuEmbedMmap = @ptrCast(@alignCast(ctx));
+        ce.dequantizeRows(tokens, out_f32);
+    }
+
     pub fn sharedDFlash2Ref(
         self: *const Qwen4MetalSession,
         lm_head_view_storage: *qwen38.gdn_metal.MetalLinearWeight,
     ) !qwen38.dflash2.TargetSharedRef {
         const lm = &(self.weights.lm_head orelse return error.InvalidConfig);
         lm_head_view_storage.* = lm.asLinearWeightView();
+        if (self.weights.cpu_embed) |*ce| {
+            return .{
+                .embed_tokens = .{
+                    .cpu_fn = .{
+                        .ctx = @ptrCast(ce),
+                        .dequant_fn = cpuEmbedDequantThunk,
+                    },
+                },
+                .lm_head = lm_head_view_storage,
+            };
+        }
+        const emb = &(self.weights.embed_tokens orelse return error.InvalidConfig);
         return .{
             .embed_tokens = .{
                 .affine_u8_g64 = .{
-                    .weight = BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    .scales = BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    .biases = BufferSlice.whole(&self.weights.embed_tokens.biases),
+                    .weight = BufferSlice.whole(&emb.weight),
+                    .scales = BufferSlice.whole(&emb.scales),
+                    .biases = BufferSlice.whole(&emb.biases),
                 },
             },
             .lm_head = lm_head_view_storage,
@@ -1901,31 +2064,7 @@ pub const Qwen4MetalSession = struct {
             var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
-            if (use_f16_hyper) {
-                try self.qwen4_kernels.encodeEmbedTileF16(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    seq_len,
-                    d,
-                    hc,
-                );
-            } else {
-                try self.qwen4_kernels.encodeEmbedTile(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    seq_len,
-                    d,
-                    hc,
-                );
-            }
+            try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), seq_len, d, hc, use_f16_hyper, false);
             enc.memoryBarrier();
 
             const slot_ple_cur: ?*Buffer = if (slot.ple_conv_state) |*p| p else null;
@@ -2066,31 +2205,7 @@ pub const Qwen4MetalSession = struct {
             var enc = try cmd.beginComputeEncoderConcurrent();
             errdefer enc.end();
 
-            if (use_f16_hyper) {
-                try self.qwen4_kernels.encodeEmbedTileF16(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    total_m,
-                    d,
-                    hc,
-                );
-            } else {
-                try self.qwen4_kernels.encodeEmbedTile(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    total_m,
-                    d,
-                    hc,
-                );
-            }
+            try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), total_m, d, hc, use_f16_hyper, false);
             enc.memoryBarrier();
 
             for (0..cfg.num_hidden_layers) |li| {
@@ -2226,17 +2341,7 @@ pub const Qwen4MetalSession = struct {
             errdefer c1.deinit();
             var enc = try c1.beginComputeEncoderConcurrent();
             errdefer enc.end();
-            try self.qwen4_kernels.encodeEmbedTile(
-                &enc,
-                BufferSlice.whole(tok_buf),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
-                BufferSlice.whole(&self.hyper_buf),
-                b_len,
-                d,
-                hc,
-            );
+            try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), b_len, d, hc, false, false);
             enc.memoryBarrier();
             for (0..cb1_end) |li| {
                 if (cfg.has_ple and li == cfg.ple_layer_idx) {
@@ -2284,17 +2389,7 @@ pub const Qwen4MetalSession = struct {
             errdefer enc.end();
 
             if (cb1_end == 0) {
-                try self.qwen4_kernels.encodeEmbedTile(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    b_len,
-                    d,
-                    hc,
-                );
+                try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), b_len, d, hc, false, false);
                 enc.memoryBarrier();
             }
 
@@ -2492,17 +2587,7 @@ pub const Qwen4MetalSession = struct {
             var enc = try c1.beginComputeEncoderConcurrent();
             errdefer enc.end();
             try self.encodePendingReplayCompute(&enc, can_fuse_pending_gdn_replay);
-            try self.qwen4_kernels.encodeEmbedTile(
-                &enc,
-                BufferSlice.whole(tok_buf),
-                BufferSlice.whole(&self.weights.embed_tokens.weight),
-                BufferSlice.whole(&self.weights.embed_tokens.scales),
-                BufferSlice.whole(&self.weights.embed_tokens.biases),
-                BufferSlice.whole(&self.hyper_buf),
-                1,
-                d,
-                hc,
-            );
+            try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), 1, d, hc, false, false);
             enc.memoryBarrier();
             self.finishPendingReplayStateSwap();
             for (0..cb1_end) |li| {
@@ -2580,17 +2665,7 @@ pub const Qwen4MetalSession = struct {
 
             if (cb1_end == 0) {
                 try self.encodePendingReplayCompute(&enc, can_fuse_pending_gdn_replay);
-                try self.qwen4_kernels.encodeEmbedTile(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    1,
-                    d,
-                    hc,
-                );
+                try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), 1, d, hc, false, false);
                 enc.memoryBarrier();
                 self.finishPendingReplayStateSwap();
             }
@@ -3283,17 +3358,7 @@ pub const Qwen4MetalSession = struct {
         const d = cfg.hidden_size;
         const hc = cfg.hc_count;
 
-        try self.qwen4_kernels.encodeEmbedTile(
-            enc,
-            BufferSlice.whole(self.curTokBuf()),
-            BufferSlice.whole(&self.weights.embed_tokens.weight),
-            BufferSlice.whole(&self.weights.embed_tokens.scales),
-            BufferSlice.whole(&self.weights.embed_tokens.biases),
-            BufferSlice.whole(&self.mtp_emb_buf.?),
-            m_mtp,
-            d,
-            1,
-        );
+        try self.encodeEmbedTileAuto(enc, BufferSlice.whole(self.curTokBuf()), BufferSlice.whole(&self.mtp_emb_buf.?), m_mtp, d, 1, false, true);
         enc.memoryBarrier();
         try self.qwen4_kernels.encodeGroupRmsNormBf16(
             enc,
@@ -3607,31 +3672,9 @@ pub const Qwen4MetalSession = struct {
             errdefer enc.end();
             try self.encodePendingReplayCompute(&enc, can_fuse_pending_gdn_replay);
             if (mm_opt) |mm| {
-                try self.qwen4_kernels.encodeEmbedTileMultimodal(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    mm.img_slots,
-                    mm.img_embeds,
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    seq_len,
-                    d,
-                    hc,
-                );
+                try self.encodeEmbedTileMultimodalAuto(&enc, BufferSlice.whole(tok_buf), mm.img_slots, mm.img_embeds, BufferSlice.whole(&self.hyper_buf), seq_len, d, hc, false, false);
             } else {
-                try self.qwen4_kernels.encodeEmbedTile(
-                    &enc,
-                    BufferSlice.whole(tok_buf),
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.hyper_buf),
-                    seq_len,
-                    d,
-                    hc,
-                );
+                try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), seq_len, d, hc, false, false);
             }
             enc.memoryBarrier();
             self.finishPendingReplayStateSwap();
@@ -3720,60 +3763,10 @@ pub const Qwen4MetalSession = struct {
                 try self.encodePendingReplayCompute(&enc, can_fuse_pending_gdn_replay);
 
                 // 1. Embedding lookup (text or multimodal visual injection) tiled across `hc_count` streams
-                if (use_f16_hyper) {
-                    if (mm_opt) |mm| {
-                        try self.qwen4_kernels.encodeEmbedTileMultimodalF16(
-                            &enc,
-                            BufferSlice.whole(tok_buf),
-                            mm.img_slots,
-                            mm.img_embeds,
-                            BufferSlice.whole(&self.weights.embed_tokens.weight),
-                            BufferSlice.whole(&self.weights.embed_tokens.scales),
-                            BufferSlice.whole(&self.weights.embed_tokens.biases),
-                            BufferSlice.whole(&self.hyper_buf),
-                            seq_len,
-                            d,
-                            hc,
-                        );
-                    } else {
-                        try self.qwen4_kernels.encodeEmbedTileF16(
-                            &enc,
-                            BufferSlice.whole(tok_buf),
-                            BufferSlice.whole(&self.weights.embed_tokens.weight),
-                            BufferSlice.whole(&self.weights.embed_tokens.scales),
-                            BufferSlice.whole(&self.weights.embed_tokens.biases),
-                            BufferSlice.whole(&self.hyper_buf),
-                            seq_len,
-                            d,
-                            hc,
-                        );
-                    }
-                } else if (mm_opt) |mm| {
-                    try self.qwen4_kernels.encodeEmbedTileMultimodal(
-                        &enc,
-                        BufferSlice.whole(tok_buf),
-                        mm.img_slots,
-                        mm.img_embeds,
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
-                        BufferSlice.whole(&self.hyper_buf),
-                        seq_len,
-                        d,
-                        hc,
-                    );
+                if (mm_opt) |mm| {
+                    try self.encodeEmbedTileMultimodalAuto(&enc, BufferSlice.whole(tok_buf), mm.img_slots, mm.img_embeds, BufferSlice.whole(&self.hyper_buf), seq_len, d, hc, use_f16_hyper, false);
                 } else {
-                    try self.qwen4_kernels.encodeEmbedTile(
-                        &enc,
-                        BufferSlice.whole(tok_buf),
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
-                        BufferSlice.whole(&self.hyper_buf),
-                        seq_len,
-                        d,
-                        hc,
-                    );
+                    try self.encodeEmbedTileAuto(&enc, BufferSlice.whole(tok_buf), BufferSlice.whole(&self.hyper_buf), seq_len, d, hc, use_f16_hyper, false);
                 }
                 enc.memoryBarrier();
                 self.finishPendingReplayStateSwap();
@@ -4007,44 +4000,12 @@ pub const Qwen4MetalSession = struct {
 
             if (mm_opt) |mm| {
                 if (mm.mtp_img_slots) |mslots| {
-                    try self.qwen4_kernels.encodeEmbedTileMultimodal(
-                        &enc,
-                        tok_slice,
-                        mslots,
-                        mm.img_embeds,
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
-                        BufferSlice.whole(&self.mtp_emb_buf.?),
-                        m_mtp,
-                        d,
-                        1,
-                    );
+                    try self.encodeEmbedTileMultimodalAuto(&enc, tok_slice, mslots, mm.img_embeds, BufferSlice.whole(&self.mtp_emb_buf.?), m_mtp, d, 1, false, true);
                 } else {
-                    try self.qwen4_kernels.encodeEmbedTile(
-                        &enc,
-                        tok_slice,
-                        BufferSlice.whole(&self.weights.embed_tokens.weight),
-                        BufferSlice.whole(&self.weights.embed_tokens.scales),
-                        BufferSlice.whole(&self.weights.embed_tokens.biases),
-                        BufferSlice.whole(&self.mtp_emb_buf.?),
-                        m_mtp,
-                        d,
-                        1,
-                    );
+                    try self.encodeEmbedTileAuto(&enc, tok_slice, BufferSlice.whole(&self.mtp_emb_buf.?), m_mtp, d, 1, false, true);
                 }
             } else {
-                try self.qwen4_kernels.encodeEmbedTile(
-                    &enc,
-                    tok_slice,
-                    BufferSlice.whole(&self.weights.embed_tokens.weight),
-                    BufferSlice.whole(&self.weights.embed_tokens.scales),
-                    BufferSlice.whole(&self.weights.embed_tokens.biases),
-                    BufferSlice.whole(&self.mtp_emb_buf.?),
-                    m_mtp,
-                    d,
-                    1,
-                );
+                try self.encodeEmbedTileAuto(&enc, tok_slice, BufferSlice.whole(&self.mtp_emb_buf.?), m_mtp, d, 1, false, true);
             }
             enc.memoryBarrier();
             try self.qwen4_kernels.encodeGroupRmsNormBf16(

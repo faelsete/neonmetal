@@ -17,6 +17,7 @@ const Hint8HostMatrix = config_mod.Hint8HostMatrix;
 const Hint4lHostMatrix = config_mod.Hint4lHostMatrix;
 const Q4RfrtFile = rfrt_io.Q4RfrtFile;
 const Qwen4EngramMmap = rfrt_io.Qwen4EngramMmap;
+const Qwen4CpuEmbedMmap = rfrt_io.Qwen4CpuEmbedMmap;
 const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 const HINT8_SEED = config_mod.HINT8_SEED;
 
@@ -449,7 +450,8 @@ pub const MetalMtpWeights = struct {
 pub const Qwen4MetalWeights = struct {
     allocator: std.mem.Allocator,
     config: Qwen4Config,
-    embed_tokens: MetalAffineG64Weight,
+    embed_tokens: ?MetalAffineG64Weight = null,
+    cpu_embed: ?Qwen4CpuEmbedMmap = null,
     layers: []MetalLayerWeights,
     ple: ?MetalPleWeights = null,
     hc_mixer: MetalHcWeights,
@@ -473,12 +475,13 @@ pub const Qwen4MetalWeights = struct {
         if (self.ple) |*p| p.deinit();
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
-        self.embed_tokens.deinit();
+        if (self.cpu_embed) |*m| m.deinit();
+        if (self.embed_tokens) |*e| e.deinit();
         self.config.deinit();
     }
 
     pub fn gpuBytes(self: *const Qwen4MetalWeights) u64 {
-        var total: u64 = self.embed_tokens.gpuBytes() + self.hc_mixer.gpuBytes();
+        var total: u64 = (if (self.embed_tokens) |*e| e.gpuBytes() else 0) + self.hc_mixer.gpuBytes();
         for (self.layers) |*l| total += l.gpuBytes();
         if (self.ple) |*p| total += p.gpuBytes();
         if (self.lm_head) |*lm| total += lm.gpuBytes();
@@ -614,6 +617,7 @@ pub const Qwen4MetalWeights = struct {
 
     pub const LoadOptions = struct {
         load_vision: bool = true,
+        cpu_embed: bool = false,
     };
 
     /// Loads a `qwen4-moe` HINT8-PC (or hybrid HINT4L MoE) `.rfrt` checkpoint directly into Metal unified memory using
@@ -985,8 +989,11 @@ pub const Qwen4MetalWeights = struct {
 
         var loader = Loader{ .alloc = allocator, .dev = device, .file = &rfrt, .jobs = &jobs };
 
-        var embed = try loader.queueAffine("embed_tokens", cfg.vocab_size, cfg.hidden_size);
-        errdefer embed.deinit();
+        var embed: ?MetalAffineG64Weight = null;
+        errdefer if (embed) |*e| e.deinit();
+        if (!opts.cpu_embed) {
+            embed = try loader.queueAffine("embed_tokens", cfg.vocab_size, cfg.hidden_size);
+        }
 
         const layers = try allocator.alloc(MetalLayerWeights, cfg.num_hidden_layers);
         var built: usize = 0;
@@ -1148,6 +1155,13 @@ pub const Qwen4MetalWeights = struct {
         }
         if (failed.load(.monotonic)) return error.TruncatedFile;
 
+        // Zero-VRAM CPU mmap of `embed_tokens` when `--cpu-embed` is enabled
+        var cpu_embed: ?Qwen4CpuEmbedMmap = null;
+        errdefer if (cpu_embed) |*m| m.deinit();
+        if (opts.cpu_embed) {
+            cpu_embed = try Qwen4CpuEmbedMmap.init(&rfrt);
+        }
+
         // Zero-VRAM CPU mmap of Zone 1 (Engram tables)
         var engram_mmap: ?Qwen4EngramMmap = null;
         errdefer if (engram_mmap) |*m| m.deinit();
@@ -1159,6 +1173,7 @@ pub const Qwen4MetalWeights = struct {
             .allocator = allocator,
             .config = cfg,
             .embed_tokens = embed,
+            .cpu_embed = cpu_embed,
             .layers = layers,
             .ple = ple,
             .hc_mixer = hc_mixer,
@@ -1166,7 +1181,7 @@ pub const Qwen4MetalWeights = struct {
             .mtp = mtp,
             .vision = vis,
             .engram_mmap = engram_mmap,
-            .engram_rfrt = if (cfg.has_ple) rfrt else blk: {
+            .engram_rfrt = if (cfg.has_ple or opts.cpu_embed) rfrt else blk: {
                 rfrt.deinit();
                 break :blk null;
             },

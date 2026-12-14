@@ -3435,6 +3435,10 @@ pub const TargetEmbedRef = union(enum) {
         scales: BufferSlice,
         biases: BufferSlice,
     },
+    cpu_fn: struct {
+        ctx: *const anyopaque,
+        dequant_fn: *const fn (ctx: *const anyopaque, tokens: []const u32, out_f32: []f32) void,
+    },
 };
 
 pub const TargetSharedRef = struct {
@@ -5392,6 +5396,11 @@ pub const DFlash2MetalSession = struct {
                 b,
                 d,
             ),
+            .cpu_fn => |cf| {
+                const toks = self.tok_buf.asSliceConst(u32) catch unreachable;
+                const dst = self.x_buf.asSliceMut(f32) catch unreachable;
+                cf.dequant_fn(cf.ctx, toks[0..b], dst[0 .. b * d]);
+            },
         }
         if (ingest_stepper) |st| _ = try st.encodeOneStage(enc);
         enc.memoryBarrier();
@@ -5668,7 +5677,7 @@ pub const DFlash2MetalSession = struct {
                     );
                 }
             },
-            .f16, .affine_u8_g64 => return error.InvalidConfig,
+            .f16, .affine_u8_g64, .cpu_fn => return error.InvalidConfig,
         }
         enc.memoryBarrier();
 

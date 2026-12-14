@@ -732,6 +732,83 @@ kernel void qwen4_embed_tile_multimodal_a8g64_f16(
     }
 }
 
+// CPU-dequantized FP32 embedding tiling kernels (for `--cpu-embed`, 0 B GPU VRAM for embed_tokens)
+kernel void qwen4_embed_tile_f32(
+    device const float* src       [[buffer(0)]],
+    device float* out             [[buffer(1)]],
+    constant EmbedTileParams& p   [[buffer(2)]],
+    uint2 gid                     [[thread_position_in_grid]])
+{
+    const uint col = gid.x;
+    const uint m = gid.y;
+    if (col >= p.d || m >= p.seq_len) return;
+    const float val = src[(ulong)m * (ulong)p.d + (ulong)col];
+    const ulong base = (ulong)m * (ulong)(p.hc_count * p.d);
+    for (uint c = 0u; c < p.hc_count; ++c) {
+        out[base + (ulong)c * (ulong)p.d + (ulong)col] = val;
+    }
+}
+
+kernel void qwen4_embed_tile_f32_f16(
+    device const float* src       [[buffer(0)]],
+    device half* out              [[buffer(1)]],
+    constant EmbedTileParams& p   [[buffer(2)]],
+    uint2 gid                     [[thread_position_in_grid]])
+{
+    const uint col = gid.x;
+    const uint m = gid.y;
+    if (col >= p.d || m >= p.seq_len) return;
+    const float val = src[(ulong)m * (ulong)p.d + (ulong)col];
+    const half hv = half(clamp(val, -65504.0f, 65504.0f));
+    const ulong base = (ulong)m * (ulong)(p.hc_count * p.d);
+    for (uint c = 0u; c < p.hc_count; ++c) {
+        out[base + (ulong)c * (ulong)p.d + (ulong)col] = hv;
+    }
+}
+
+kernel void qwen4_embed_tile_multimodal_f32(
+    device const float* src        [[buffer(0)]],
+    device const int* img_slots    [[buffer(1)]],
+    device const float* img_embeds [[buffer(2)]],
+    device float* out              [[buffer(3)]],
+    constant EmbedTileParams& p    [[buffer(4)]],
+    uint2 gid                      [[thread_position_in_grid]])
+{
+    const uint col = gid.x;
+    const uint m = gid.y;
+    if (col >= p.d || m >= p.seq_len) return;
+    const int slot = img_slots[m];
+    const float val = (slot >= 0)
+        ? img_embeds[(ulong)(uint)slot * (ulong)p.d + (ulong)col]
+        : src[(ulong)m * (ulong)p.d + (ulong)col];
+    const ulong base = (ulong)m * (ulong)(p.hc_count * p.d);
+    for (uint c = 0u; c < p.hc_count; ++c) {
+        out[base + (ulong)c * (ulong)p.d + (ulong)col] = val;
+    }
+}
+
+kernel void qwen4_embed_tile_multimodal_f32_f16(
+    device const float* src        [[buffer(0)]],
+    device const int* img_slots    [[buffer(1)]],
+    device const float* img_embeds [[buffer(2)]],
+    device half* out               [[buffer(3)]],
+    constant EmbedTileParams& p    [[buffer(4)]],
+    uint2 gid                      [[thread_position_in_grid]])
+{
+    const uint col = gid.x;
+    const uint m = gid.y;
+    if (col >= p.d || m >= p.seq_len) return;
+    const int slot = img_slots[m];
+    const float val = (slot >= 0)
+        ? img_embeds[(ulong)(uint)slot * (ulong)p.d + (ulong)col]
+        : src[(ulong)m * (ulong)p.d + (ulong)col];
+    const half hv = half(clamp(val, -65504.0f, 65504.0f));
+    const ulong base = (ulong)m * (ulong)(p.hc_count * p.d);
+    for (uint c = 0u; c < p.hc_count; ++c) {
+        out[base + (ulong)c * (ulong)p.d + (ulong)col] = hv;
+    }
+}
+
 kernel void qwen4_f16_to_f32(
     device const half* src [[buffer(0)]],
     device float* dst      [[buffer(1)]],

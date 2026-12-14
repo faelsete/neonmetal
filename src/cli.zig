@@ -111,6 +111,7 @@ pub const ServeOpts = struct {
     max_context_explicit: bool = false,
     initial_kv_cap: ?usize = null,
     load_vision: bool = true,
+    cpu_embed: bool = false,
     prefill_chunk_tokens: usize = 512,
     prefill_chunk_explicit: bool = false,
     prefix_cache_entries: usize = 16,
@@ -279,6 +280,7 @@ pub const GenerateQwen4Opts = struct {
     max_context: usize = 32768,
     initial_kv_cap: ?usize = null,
     load_vision: bool = true,
+    cpu_embed: bool = false,
     prefill_chunk: usize = serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_quant: metal.KvPrecision = .i8,
     draft_mode: qwen38.DraftMode = .cascade,
@@ -585,6 +587,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.initial_kv_cap = val;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
                 opts.load_vision = false;
+            } else if (std.mem.eql(u8, flag, "--cpu-embed")) {
+                opts.cpu_embed = true;
             } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
                 const raw = try nextValue(args, &i);
                 opts.prefill_chunk_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -1116,6 +1120,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.initial_kv_cap = val;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
                 opts.load_vision = false;
+            } else if (std.mem.eql(u8, flag, "--cpu-embed")) {
+                opts.cpu_embed = true;
             } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
@@ -2978,6 +2984,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .max_context_tokens = effective_max_ctx,
         .initial_kv_cap = opts.initial_kv_cap,
         .load_vision = opts.load_vision,
+        .cpu_embed = opts.cpu_embed,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
@@ -3121,7 +3128,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
         Io.Dir.cwd(),
         io,
         opts.model_path,
-        .{ .load_vision = opts.load_vision },
+        .{ .load_vision = opts.load_vision, .cpu_embed = opts.cpu_embed },
     ) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(

@@ -536,6 +536,7 @@ pub const Qwen4ServeConfig = struct {
     dflash2_dir: ?[]const u8 = null,
     use_wy64_prefill: bool = true,
     load_vision: bool = true,
+    cpu_embed: bool = false,
     initial_kv_cap: ?usize = null,
 };
 
@@ -936,7 +937,7 @@ pub const Qwen4ServeEngine = struct {
             dir,
             io,
             rfrt_path,
-            .{ .load_vision = cfg.load_vision },
+            .{ .load_vision = cfg.load_vision, .cpu_embed = cfg.cpu_embed },
         );
         errdefer weights.deinit();
 

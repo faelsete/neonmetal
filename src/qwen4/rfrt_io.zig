@@ -764,6 +764,99 @@ pub const Qwen4EngramMmap = struct {
     }
 };
 
+/// Zero-VRAM CPU-only `MAP_SHARED` mmap for Affine-U8-G64 `embed_tokens` (~508 MiB on Qwen4-35B).
+/// Eliminates GPU wired VRAM for `embed_tokens` without requiring `.rfrt` reconversion!
+pub const Qwen4CpuEmbedMmap = struct {
+    mapping: []align(std.heap.page_size_min) const u8,
+    vocab_size: usize,
+    hidden_size: usize,
+    groups_per_row: usize,
+    weight_off: usize,
+    scales_off: usize,
+    biases_off: usize,
+
+    pub fn init(rfrt: *const Q4RfrtFile) !Qwen4CpuEmbedMmap {
+        const cfg = &rfrt.header.config;
+        const v = cfg.vocab_size;
+        const d = cfg.hidden_size;
+        const groups = d / AFFINE_GROUP_SIZE;
+
+        const we = try rfrt.require("embed_tokens.weight");
+        const se = try rfrt.require("embed_tokens.scales");
+        const be = try rfrt.require("embed_tokens.biases");
+
+        if (we.dtype != .u8 or se.dtype != .bf16 or be.dtype != .bf16) return error.TensorDTypeMismatch;
+        if (we.dims[0] != v or we.dims[1] != d) return error.TensorShapeMismatch;
+        if (se.dims[0] != v or se.dims[1] != groups) return error.TensorShapeMismatch;
+        if (be.dims[0] != v or be.dims[1] != groups) return error.TensorShapeMismatch;
+
+        const min_off: u64 = @min(we.data_offset, @min(se.data_offset, be.data_offset));
+        const max_end: u64 = @max(we.data_offset + we.byte_len, @max(se.data_offset + se.byte_len, be.data_offset + be.byte_len));
+
+        const page_size: u64 = std.heap.pageSize();
+        const aligned_base: u64 = min_off & ~(page_size - 1);
+        const map_len: usize = @intCast(max_end - aligned_base);
+
+        const raw_map = std.posix.mmap(
+            null,
+            map_len,
+            .{ .READ = true },
+            .{ .TYPE = .SHARED },
+            rfrt.file.handle,
+            @intCast(aligned_base),
+        ) catch return error.MmapFailed;
+
+        _ = std.c.madvise(@constCast(raw_map.ptr), raw_map.len, std.c.MADV.RANDOM);
+
+        return .{
+            .mapping = raw_map,
+            .vocab_size = v,
+            .hidden_size = d,
+            .groups_per_row = groups,
+            .weight_off = @intCast(we.data_offset - aligned_base),
+            .scales_off = @intCast(se.data_offset - aligned_base),
+            .biases_off = @intCast(be.data_offset - aligned_base),
+        };
+    }
+
+    pub fn deinit(self: *Qwen4CpuEmbedMmap) void {
+        if (self.mapping.len > 0) {
+            std.posix.munmap(self.mapping);
+            self.mapping = &.{};
+        }
+    }
+
+    /// Dequantizes `tokens` (`[seq_len]`) from Affine-U8-G64 into `out_f32` (`[seq_len * hidden_size]`).
+    pub fn dequantizeRows(self: *const Qwen4CpuEmbedMmap, tokens: []const u32, out_f32: []f32) void {
+        const d = self.hidden_size;
+        const groups = self.groups_per_row;
+        const Vec8U8 = @Vector(8, u8);
+        const Vec8F32 = @Vector(8, f32);
+
+        for (tokens, 0..) |tok_u32, t| {
+            const row_idx: usize = @min(@as(usize, tok_u32), self.vocab_size - 1);
+            const w_ptr = self.mapping[self.weight_off + row_idx * d ..][0..d];
+            const s_bytes = self.mapping[self.scales_off + row_idx * groups * 2 ..][0 .. groups * 2];
+            const b_bytes = self.mapping[self.biases_off + row_idx * groups * 2 ..][0 .. groups * 2];
+            const dst = out_f32[t * d ..][0..d];
+
+            for (0..groups) |g| {
+                const s_u16 = std.mem.readInt(u16, s_bytes[g * 2 ..][0..2], .little);
+                const b_u16 = std.mem.readInt(u16, b_bytes[g * 2 ..][0..2], .little);
+                const sv: Vec8F32 = @splat(config_mod.bf16ToF32(s_u16));
+                const bv: Vec8F32 = @splat(config_mod.bf16ToF32(b_u16));
+                const base = g * AFFINE_GROUP_SIZE;
+                var j: usize = 0;
+                while (j < AFFINE_GROUP_SIZE) : (j += 8) {
+                    const wu8: Vec8U8 = w_ptr[base + j ..][0..8].*;
+                    const wf: Vec8F32 = @floatFromInt(wu8);
+                    dst[base + j ..][0..8].* = @mulAdd(Vec8F32, wf, sv, bv);
+                }
+            }
+        }
+    }
+};
+
 extern "c" fn pthread_mutex_lock(mutex: *std.c.pthread_mutex_t) c_int;
 extern "c" fn pthread_mutex_unlock(mutex: *std.c.pthread_mutex_t) c_int;
 extern "c" fn pthread_cond_wait(cond: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t) c_int;

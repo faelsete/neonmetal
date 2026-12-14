@@ -406,6 +406,10 @@ pub const Qwen4KernelLib = struct {
     embed_tile_a8g64_f16: Pipeline,
     embed_tile_multimodal_a8g64: Pipeline,
     embed_tile_multimodal_a8g64_f16: Pipeline,
+    embed_tile_f32: Pipeline,
+    embed_tile_f32_f16: Pipeline,
+    embed_tile_multimodal_f32: Pipeline,
+    embed_tile_multimodal_f32_f16: Pipeline,
     f16_to_f32: Pipeline,
     group_rmsnorm_bf16: Pipeline,
     group_rmsnorm_bf16_f16in: Pipeline,
@@ -572,6 +576,14 @@ pub const Qwen4KernelLib = struct {
         errdefer embed_tile_mm.deinit();
         var embed_tile_mm_f16 = try Pipeline.init(device, &library, "qwen4_embed_tile_multimodal_a8g64_f16");
         errdefer embed_tile_mm_f16.deinit();
+        var embed_tile_f32_p = try Pipeline.init(device, &library, "qwen4_embed_tile_f32");
+        errdefer embed_tile_f32_p.deinit();
+        var embed_tile_f32_f16_p = try Pipeline.init(device, &library, "qwen4_embed_tile_f32_f16");
+        errdefer embed_tile_f32_f16_p.deinit();
+        var embed_tile_mm_f32_p = try Pipeline.init(device, &library, "qwen4_embed_tile_multimodal_f32");
+        errdefer embed_tile_mm_f32_p.deinit();
+        var embed_tile_mm_f32_f16_p = try Pipeline.init(device, &library, "qwen4_embed_tile_multimodal_f32_f16");
+        errdefer embed_tile_mm_f32_f16_p.deinit();
         var f16_to_f32_p = try Pipeline.init(device, &library, "qwen4_f16_to_f32");
         errdefer f16_to_f32_p.deinit();
         var group_rms = try Pipeline.init(device, &library, "qwen4_group_rmsnorm_bf16");
@@ -930,6 +942,10 @@ pub const Qwen4KernelLib = struct {
             .embed_tile_a8g64_f16 = embed_tile_f16,
             .embed_tile_multimodal_a8g64 = embed_tile_mm,
             .embed_tile_multimodal_a8g64_f16 = embed_tile_mm_f16,
+            .embed_tile_f32 = embed_tile_f32_p,
+            .embed_tile_f32_f16 = embed_tile_f32_f16_p,
+            .embed_tile_multimodal_f32 = embed_tile_mm_f32_p,
+            .embed_tile_multimodal_f32_f16 = embed_tile_mm_f32_f16_p,
             .f16_to_f32 = f16_to_f32_p,
             .group_rmsnorm_bf16 = group_rms,
             .group_rmsnorm_bf16_f16in = group_rms_f16in,
@@ -1231,6 +1247,10 @@ pub const Qwen4KernelLib = struct {
         self.group_rmsnorm_bf16_f16in.deinit();
         self.group_rmsnorm_bf16.deinit();
         self.f16_to_f32.deinit();
+        self.embed_tile_multimodal_f32_f16.deinit();
+        self.embed_tile_multimodal_f32.deinit();
+        self.embed_tile_f32_f16.deinit();
+        self.embed_tile_f32.deinit();
         self.embed_tile_multimodal_a8g64_f16.deinit();
         self.embed_tile_multimodal_a8g64.deinit();
         self.embed_tile_a8g64_f16.deinit();
@@ -1537,6 +1557,110 @@ pub const Qwen4KernelLib = struct {
                 out.binding(6),
             },
             &.{BytesBinding.fromValue(EmbedTileParams, &params, 7)},
+        );
+    }
+
+    pub fn encodeEmbedTileF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        src_f32: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = EmbedTileParams{
+            .seq_len = @intCast(seq_len),
+            .d = @intCast(d),
+            .groups = @intCast(d / config_mod.AFFINE_GROUP_SIZE),
+            .hc_count = @intCast(hc_count),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d)), 256);
+        try enc.dispatchThreads(
+            &self.embed_tile_f32,
+            .{ @intCast(d), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src_f32.binding(0), out.binding(1) },
+            &.{BytesBinding.fromValue(EmbedTileParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeEmbedTileF32F16(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        src_f32: BufferSlice,
+        out_f16: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = EmbedTileParams{
+            .seq_len = @intCast(seq_len),
+            .d = @intCast(d),
+            .groups = @intCast(d / config_mod.AFFINE_GROUP_SIZE),
+            .hc_count = @intCast(hc_count),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d)), 256);
+        try enc.dispatchThreads(
+            &self.embed_tile_f32_f16,
+            .{ @intCast(d), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src_f32.binding(0), out_f16.binding(1) },
+            &.{BytesBinding.fromValue(EmbedTileParams, &params, 2)},
+        );
+    }
+
+    pub fn encodeEmbedTileMultimodalF32(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        src_f32: BufferSlice,
+        img_slots: BufferSlice,
+        img_embeds: BufferSlice,
+        out: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = EmbedTileParams{
+            .seq_len = @intCast(seq_len),
+            .d = @intCast(d),
+            .groups = @intCast(d / config_mod.AFFINE_GROUP_SIZE),
+            .hc_count = @intCast(hc_count),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d)), 256);
+        try enc.dispatchThreads(
+            &self.embed_tile_multimodal_f32,
+            .{ @intCast(d), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src_f32.binding(0), img_slots.binding(1), img_embeds.binding(2), out.binding(3) },
+            &.{BytesBinding.fromValue(EmbedTileParams, &params, 4)},
+        );
+    }
+
+    pub fn encodeEmbedTileMultimodalF32F16(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        src_f32: BufferSlice,
+        img_slots: BufferSlice,
+        img_embeds: BufferSlice,
+        out_f16: BufferSlice,
+        seq_len: usize,
+        d: usize,
+        hc_count: usize,
+    ) MetalError!void {
+        const params = EmbedTileParams{
+            .seq_len = @intCast(seq_len),
+            .d = @intCast(d),
+            .groups = @intCast(d / config_mod.AFFINE_GROUP_SIZE),
+            .hc_count = @intCast(hc_count),
+        };
+        const tg_x: u64 = @min(@as(u64, @intCast(d)), 256);
+        try enc.dispatchThreads(
+            &self.embed_tile_multimodal_f32_f16,
+            .{ @intCast(d), @intCast(seq_len), 1 },
+            .{ tg_x, 1, 1 },
+            &.{ src_f32.binding(0), img_slots.binding(1), img_embeds.binding(2), out_f16.binding(3) },
+            &.{BytesBinding.fromValue(EmbedTileParams, &params, 4)},
         );
     }
 
