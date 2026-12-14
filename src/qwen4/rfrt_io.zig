@@ -297,6 +297,7 @@ pub const Q4HeaderInfo = struct {
     tensor_table_offset: u64,
     data_offset: u64,
     file_size: u64,
+    model_fingerprint: u64 = 0,
     config: Qwen4Config,
 
     pub fn deinit(self: *Q4HeaderInfo) void {
@@ -315,6 +316,14 @@ pub const Q4HeaderInfo = struct {
         return (self.flags & FLAG_Q4_MOE_HINT4L) != 0;
     }
 };
+
+pub fn computeModelFingerprint(file_size: u64, raw: *const [Q4_HEADER_BYTES]u8) u64 {
+    var h = std.hash.Wyhash.init(0x5246_4B56_3030_3031);
+    const sz_le = std.mem.nativeToLittle(u64, file_size);
+    h.update(std.mem.asBytes(&sz_le));
+    h.update(raw);
+    return h.final();
+}
 
 pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_BYTES]u8) (Q4IoError || config_mod.Qwen4Error)!Q4HeaderInfo {
     const kind = model.peekRfrtArchKind(raw[0..128]) catch |err| switch (err) {
@@ -435,6 +444,7 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
         .tensor_table_offset = table_off,
         .data_offset = data_off,
         .file_size = file_size,
+        .model_fingerprint = computeModelFingerprint(file_size, raw),
         .config = cfg,
     };
 }

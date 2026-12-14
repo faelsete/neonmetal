@@ -24,6 +24,10 @@ pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
 pub const MAX_BATCH_SLOTS: usize = qwen4.session.MAX_BATCH_SLOTS;
 pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 2048;
+pub const DEFAULT_KV_CACHE_TTL_DAYS: u32 = 7;
+pub const DEFAULT_KV_CACHE_MAX_GIB: u64 = 50;
+pub const DEFAULT_KV_CACHE_MIN_TOKENS: usize = 4096;
+pub const DISK_CACHE_SAVE_GROWTH_TOKENS: usize = 2048;
 
 /// Handover state emitted when a single-stream request yields mid-decode so it can seamlessly
 /// continue in Batch Slot 0 alongside newly arrived concurrent requests.
@@ -557,6 +561,10 @@ pub const Qwen4ServeConfig = struct {
     cpu_embed: bool = false,
     expert_slots: ?usize = null,
     initial_kv_cap: ?usize = null,
+    kv_cache_dir: ?[]const u8 = null,
+    kv_cache_ttl_days: u32 = DEFAULT_KV_CACHE_TTL_DAYS,
+    kv_cache_max_gib: u64 = DEFAULT_KV_CACHE_MAX_GIB,
+    kv_cache_min_tokens: usize = DEFAULT_KV_CACHE_MIN_TOKENS,
 };
 
 /// Measured Apple M5 Max pure-8-bit (`HINT8-PC` + indirect MoE) Qwen4-35B-A3B short-context
@@ -880,6 +888,13 @@ pub const DFlash2VerifyKController = struct {
     }
 };
 
+const DiskSaveRecord = struct {
+    prefix_hash: u64 = 0,
+    seq_len: usize = 0,
+    use_tick: u64 = 0,
+    file_hex: [32]u8 = @splat(0),
+};
+
 const PrefixSlot = struct {
     tokens: std.ArrayList(u32) = .empty,
     prefill_logits: []f32 = &.{},
@@ -895,6 +910,7 @@ pub const Qwen4ServeEngine = struct {
     device: *Device,
     io: Io,
     rfrt_path_owned: ?[]u8 = null,
+    kv_cache_dir_owned: ?[]u8 = null,
     config: Qwen4ServeConfig,
 
     qwen4_kernels: qwen4.Qwen4KernelLib,
@@ -917,6 +933,10 @@ pub const Qwen4ServeEngine = struct {
     active_slot_idx: ?usize = null,
     active_tokens: std.ArrayList(u32) = .empty,
     prefix_use_counter: u64 = 0,
+
+    // SSD KV disk cache save throttling history
+    recent_disk_saves: [16]DiskSaveRecord = @splat(.{}),
+    disk_save_tick: u64 = 0,
 
     // Reusable buffers
     logits_scratch: []f32,
@@ -967,6 +987,17 @@ pub const Qwen4ServeEngine = struct {
         else
             null;
         errdefer if (rfrt_path_owned) |p| allocator.free(p);
+
+        const kv_cache_dir_owned: ?[]u8 = if (cfg.kv_cache_dir) |dpath|
+            try allocator.dupe(u8, dpath)
+        else
+            null;
+        errdefer if (kv_cache_dir_owned) |p| allocator.free(p);
+        if (kv_cache_dir_owned) |cache_dir| {
+            try Io.Dir.cwd().createDirPath(io, cache_dir);
+            const max_bytes = cfg.kv_cache_max_gib *| (1024 * 1024 * 1024);
+            _ = qwen4.kv_disk_cache.prune(allocator, io, cache_dir, cfg.kv_cache_ttl_days, max_bytes) catch {};
+        }
 
         const has_mtp_weights: bool = if (@hasField(qwen4.Qwen4Config, "has_mtp"))
             weights.config.has_mtp
@@ -1045,6 +1076,7 @@ pub const Qwen4ServeEngine = struct {
             .device = device,
             .io = io,
             .rfrt_path_owned = rfrt_path_owned,
+            .kv_cache_dir_owned = kv_cache_dir_owned,
             .config = cfg,
             .qwen4_kernels = q4_kernels,
             .qwen38_kernels = q38_kernels,
@@ -1170,6 +1202,7 @@ pub const Qwen4ServeEngine = struct {
         if (self.dflash2_weights) |*dw| dw.deinit();
         if (self.dflash2_kernels) |*dk| dk.deinit();
         self.weights.deinit();
+        if (self.kv_cache_dir_owned) |p| self.allocator.free(p);
         if (self.rfrt_path_owned) |p| self.allocator.free(p);
         if (self.vision_kernels) |*vk| vk.deinit();
         if (self.int8_kernels) |*ik| ik.deinit();
@@ -1261,6 +1294,117 @@ pub const Qwen4ServeEngine = struct {
             .total_tokens_emitted = self.total_tokens_emitted,
             .guest_requests_served = self.guest_requests_served,
         };
+    }
+
+    fn recordDiskSave(self: *Qwen4ServeEngine, tokens: []const u32, file_hex: [32]u8) void {
+        if (tokens.len == 0) return;
+        const p_hash = qwen4.kv_disk_cache.computePrefixHash64(tokens);
+        self.disk_save_tick +%= 1;
+        const tick = self.disk_save_tick;
+
+        var empty_idx: ?usize = null;
+        var oldest_idx: usize = 0;
+        var oldest_tick: u64 = std.math.maxInt(u64);
+        for (self.recent_disk_saves, 0..) |rec, idx| {
+            if (rec.seq_len == tokens.len and rec.prefix_hash == p_hash) {
+                self.recent_disk_saves[idx] = .{
+                    .prefix_hash = p_hash,
+                    .seq_len = tokens.len,
+                    .use_tick = tick,
+                    .file_hex = file_hex,
+                };
+                return;
+            }
+            if (rec.seq_len == 0 and empty_idx == null) {
+                empty_idx = idx;
+            } else if (rec.use_tick < oldest_tick) {
+                oldest_tick = rec.use_tick;
+                oldest_idx = idx;
+            }
+        }
+        const target = empty_idx orelse oldest_idx;
+        self.recent_disk_saves[target] = .{
+            .prefix_hash = p_hash,
+            .seq_len = tokens.len,
+            .use_tick = tick,
+            .file_hex = file_hex,
+        };
+    }
+
+    fn cacheFileExists(self: *const Qwen4ServeEngine, cache_dir: []const u8, file_hex: *const [32]u8) bool {
+        var dir = Io.Dir.cwd().openDir(self.io, cache_dir, .{}) catch return false;
+        defer dir.close(self.io);
+        const fname = qwen4.kv_disk_cache.formatCacheFileName(file_hex);
+        _ = dir.statFile(self.io, &fname, .{}) catch return false;
+        return true;
+    }
+
+    fn maybeSaveDiskCache(
+        self: *Qwen4ServeEngine,
+        sess: *qwen4.Qwen4MetalSession,
+        logits_opt: ?[]const f32,
+    ) void {
+        const cache_dir = self.kv_cache_dir_owned orelse return;
+        if (!self.shouldSaveDiskCache(self.active_tokens.items, cache_dir)) return;
+        std.debug.assert(sess.pos == self.active_tokens.items.len);
+        const max_bytes = self.config.kv_cache_max_gib *| (1024 * 1024 * 1024);
+        const t_save0 = metal.profiler.hostTimeNs();
+        if (qwen4.kv_disk_cache.save(
+            self.allocator,
+            self.io,
+            cache_dir,
+            self.weights.model_fingerprint,
+            sess,
+            self.active_tokens.items,
+            .{
+                .ttl_days = self.config.kv_cache_ttl_days,
+                .max_bytes = max_bytes,
+                .logits = logits_opt,
+            },
+        )) |save_res| {
+            self.recordDiskSave(self.active_tokens.items, save_res.file_hex);
+            const elapsed_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t_save0)) / 1_000_000.0;
+            std.debug.print(
+                "[kv-disk-cache] SAVED seq_len={d} bytes={d} file={s} ({d:.1} ms)\n",
+                .{ save_res.seq_len, save_res.bytes_written, save_res.file_name, elapsed_ms },
+            );
+        } else |err| {
+            std.debug.print("[kv-disk-cache] WARN save failed: {s}\n", .{@errorName(err)});
+        }
+    }
+
+    fn shouldSaveDiskCache(self: *Qwen4ServeEngine, tokens: []const u32, cache_dir: []const u8) bool {
+        if (tokens.len < self.config.kv_cache_min_tokens or tokens.len == 0) return false;
+
+        const exact_hex = qwen4.kv_disk_cache.computePrefixHashHex(
+            self.weights.model_fingerprint,
+            self.config.kv_precision,
+            tokens,
+        );
+        if (self.cacheFileExists(cache_dir, &exact_hex)) {
+            self.recordDiskSave(tokens, exact_hex);
+            return false;
+        }
+
+        var best_idx: ?usize = null;
+        var best_len: usize = 0;
+        for (self.recent_disk_saves, 0..) |rec, idx| {
+            if (rec.seq_len == 0 or rec.seq_len > tokens.len) continue;
+            if (rec.seq_len <= best_len) continue;
+            if (qwen4.kv_disk_cache.computePrefixHash64(tokens[0..rec.seq_len]) == rec.prefix_hash) {
+                best_len = rec.seq_len;
+                best_idx = idx;
+            }
+        }
+        if (best_idx) |bi| {
+            const growth = tokens.len - best_len;
+            if (growth < DISK_CACHE_SAVE_GROWTH_TOKENS and
+                self.cacheFileExists(cache_dir, &self.recent_disk_saves[bi].file_hex))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
@@ -1559,49 +1703,113 @@ pub const Qwen4ServeEngine = struct {
             }
         }
 
-        // 3. Prepare main session (prefix cache hit or fresh reset)
+        // 3. Check persistent SSD KV cache if RAM has no full exact match
         var cached_tokens: usize = 0;
-        if (best_len > 0) {
-            if (best_slot) |si| {
-                try self.session.restorePrefixCheckpoint(si);
-                self.invalidateDeeperPrefixSlots(best_len);
-                self.active_tokens.clearRetainingCapacity();
-                try self.active_tokens.appendSlice(self.allocator, self.prefix_slots[si].tokens.items);
-                self.prefix_use_counter += 1;
-                self.prefix_slots[si].last_used_seq = self.prefix_use_counter;
-                self.active_slot_idx = si;
-                if (best_len == req.prompt.len) {
-                    std.debug.assert(self.prefix_slots[si].has_prefill_logits);
-                    @memcpy(self.logits_scratch, self.prefix_slots[si].prefill_logits);
-                }
-                if (self.dflash2_session) |*df| {
-                    if (df.prefixCheckpointPosAt(si) == self.prefix_slots[si].tokens.items.len) {
-                        try df.restorePrefixCheckpointAt(si);
-                        self.dflash2_synced = true;
-                    } else {
-                        df.reset();
-                        self.dflash2_synced = false;
-                    }
-                }
-            } else {
-                if (self.dflash2_session) |*df| {
-                    if (!self.dflash2_synced or df.ctx_len != self.active_tokens.items.len) {
-                        df.reset();
-                        self.dflash2_synced = false;
+        var disk_loaded = false;
+        if (!has_images and best_len < req.prompt.len) {
+            if (self.kv_cache_dir_owned) |cache_dir| {
+                const t_disk0 = metal.profiler.hostTimeNs();
+                if (qwen4.kv_disk_cache.findBestMatch(
+                    self.allocator,
+                    self.io,
+                    cache_dir,
+                    self.weights.model_fingerprint,
+                    self.config.kv_precision,
+                    req.prompt,
+                    .{ .require_logits_on_exact = true },
+                ) catch |err| blk: {
+                    std.debug.print("[kv-disk-cache] WARN findBestMatch failed: {s}\n", .{@errorName(err)});
+                    break :blk null;
+                }) |disk_match_val| {
+                    var disk_match = disk_match_val;
+                    defer disk_match.deinit(self.allocator);
+                    if (disk_match.match_len > best_len) {
+                        const logits_dst: ?[]f32 = if (disk_match.match_len == req.prompt.len)
+                            self.logits_scratch
+                        else
+                            null;
+                        if (qwen4.kv_disk_cache.load(
+                            self.allocator,
+                            self.io,
+                            disk_match.file_path,
+                            &self.session,
+                            .{
+                                .expected_fingerprint = self.weights.model_fingerprint,
+                                .logits_out = logits_dst,
+                            },
+                        )) |load_res| {
+                            self.invalidateAllPrefixSlots();
+                            self.active_tokens.clearRetainingCapacity();
+                            try self.active_tokens.appendSlice(self.allocator, req.prompt[0..load_res.seq_len]);
+                            self.suffix_drafter.resetAll();
+                            if (self.dflash2_session) |*df| {
+                                df.reset();
+                                self.dflash2_synced = false;
+                            }
+                            cached_tokens = load_res.seq_len;
+                            self.prefix_reuse_hits += 1;
+                            self.total_cached_prompt_tokens += cached_tokens;
+                            self.recordDiskSave(req.prompt[0..load_res.seq_len], disk_match.file_hex);
+                            disk_loaded = true;
+                            const elapsed_ms = @as(f64, @floatFromInt(metal.profiler.hostTimeNs() -| t_disk0)) / 1_000_000.0;
+                            std.debug.print(
+                                "[kv-disk-cache] HIT seq_len={d}/{d} file={s} ({d:.1} ms)\n",
+                                .{ load_res.seq_len, req.prompt.len, disk_match.file_name, elapsed_ms },
+                            );
+                        } else |err| {
+                            std.debug.print("[kv-disk-cache] WARN load failed ({s}): {s}\n", .{ disk_match.file_name, @errorName(err) });
+                            best_len = 0;
+                            best_slot = null;
+                        }
                     }
                 }
             }
-            cached_tokens = best_len;
-            self.prefix_reuse_hits += 1;
-            self.total_cached_prompt_tokens += cached_tokens;
-        } else {
-            try self.session.reset();
-            self.active_tokens.clearRetainingCapacity();
-            self.invalidateAllPrefixSlots();
-            self.suffix_drafter.resetAll();
-            if (self.dflash2_session) |*df| df.reset();
-            self.dflash2_synced = (!has_images and self.dflash2_session != null);
-            self.prefix_reuse_misses += 1;
+        }
+
+        // 4. Prepare main session (RAM prefix cache hit or fresh reset when disk did not load)
+        if (!disk_loaded) {
+            if (best_len > 0) {
+                if (best_slot) |si| {
+                    try self.session.restorePrefixCheckpoint(si);
+                    self.invalidateDeeperPrefixSlots(best_len);
+                    self.active_tokens.clearRetainingCapacity();
+                    try self.active_tokens.appendSlice(self.allocator, self.prefix_slots[si].tokens.items);
+                    self.prefix_use_counter += 1;
+                    self.prefix_slots[si].last_used_seq = self.prefix_use_counter;
+                    self.active_slot_idx = si;
+                    if (best_len == req.prompt.len) {
+                        std.debug.assert(self.prefix_slots[si].has_prefill_logits);
+                        @memcpy(self.logits_scratch, self.prefix_slots[si].prefill_logits);
+                    }
+                    if (self.dflash2_session) |*df| {
+                        if (df.prefixCheckpointPosAt(si) == self.prefix_slots[si].tokens.items.len) {
+                            try df.restorePrefixCheckpointAt(si);
+                            self.dflash2_synced = true;
+                        } else {
+                            df.reset();
+                            self.dflash2_synced = false;
+                        }
+                    }
+                } else {
+                    if (self.dflash2_session) |*df| {
+                        if (!self.dflash2_synced or df.ctx_len != self.active_tokens.items.len) {
+                            df.reset();
+                            self.dflash2_synced = false;
+                        }
+                    }
+                }
+                cached_tokens = best_len;
+                self.prefix_reuse_hits += 1;
+                self.total_cached_prompt_tokens += cached_tokens;
+            } else {
+                try self.session.reset();
+                self.active_tokens.clearRetainingCapacity();
+                self.invalidateAllPrefixSlots();
+                self.suffix_drafter.resetAll();
+                if (self.dflash2_session) |*df| df.reset();
+                self.dflash2_synced = (!has_images and self.dflash2_session != null);
+                self.prefix_reuse_misses += 1;
+            }
         }
 
         var handover: BatchHandoverState = undefined;
@@ -1925,6 +2133,14 @@ pub const Qwen4ServeEngine = struct {
 
         var next_tok: u32 = 0;
         var have_next = false;
+        const LogitsSource = enum {
+            scratch,
+            sess_logits_buf,
+            verify_row,
+            unavailable,
+        };
+        var logits_src: LogitsSource = if (!has_images) .scratch else .unavailable;
+        var logits_verify_row: usize = 0;
 
         // Emit token 0 immediately BEFORE running the 3 shadow BPE re-tokenizations + SAM
         // prompt indexing so warm/exact-cache TTFT never waits on suffix indexing!
@@ -1939,6 +2155,9 @@ pub const Qwen4ServeEngine = struct {
             }
             const first = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
             if (self.isStopToken(first.tok, req)) {
+                if (!is_guest and !has_images) {
+                    self.maybeSaveDiskCache(sess, self.logits_scratch);
+                }
                 return .{
                     .stop_reason = .eos,
                     .cached_prompt_tokens = cached_tokens,
@@ -2124,6 +2343,7 @@ pub const Qwen4ServeEngine = struct {
                         }
                     }
                     _ = try sess.decodeStep(next_tok);
+                    logits_src = .unavailable;
                     if (keep_dflash2_synced) {
                         const tap_range = sess.tappedHiddenRange(1) orelse return error.InvalidConfig;
                         try df_opt.?.ingestTargetContextGpu(tap_range, 1, false);
@@ -2150,6 +2370,7 @@ pub const Qwen4ServeEngine = struct {
                             std.debug.assert(sess.pos == self.active_tokens.items.len);
                         }
                         @memcpy(self.logits_scratch, lg);
+                        logits_src = .scratch;
                     }
                     const post = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
                     if (self.isStopToken(post.tok, req)) {
@@ -2342,6 +2563,7 @@ pub const Qwen4ServeEngine = struct {
                         0;
                     const pen_fits_base = !has_penalties or pen_cache.entries.items.len <= qwen4.session.MAX_GPU_PENALTY_BASE;
                     var can_gpu_topk = (gpu_topk_k >= 2 and pen_fits_base);
+                    var used_gpu_penalties_inplace = false;
 
                     const ver_out: speculative.VerifyOutcome = if (can_gpu_greedy) blk: {
                         const argmax_toks = try sess.verifyDraftTokensGreedy(verify_in[0..m]);
@@ -2383,6 +2605,7 @@ pub const Qwen4ServeEngine = struct {
                         defer pen_cache.restoreMasked(&mask_save);
 
                         if (can_gpu_topk) {
+                            used_gpu_penalties_inplace = (pen_spec_opt != null);
                             const out_v: speculative.VerifyOutcome = if (want_sum_exp_topk) sblk: {
                                 if (comptime !has_sum_exp_verify) unreachable;
                                 const tk_res = try sess.verifyDraftTokensTopKWithSumExp(
@@ -2515,6 +2738,12 @@ pub const Qwen4ServeEngine = struct {
                     // - Otherwise commit `1 + emitted_drafts` (`next_tok` + emitted accepted drafts).
                     const consumed = if (stop_idx) |si| (1 + si + 1) else (1 + emitted_drafts);
                     try sess.restoreStateTo(consumed);
+                    if (used_gpu_penalties_inplace or consumed == 0) {
+                        logits_src = .unavailable;
+                    } else {
+                        logits_src = .verify_row;
+                        logits_verify_row = consumed - 1;
+                    }
                     if (!is_guest and !has_images) {
                         try self.active_tokens.appendSlice(self.allocator, verify_in[0..consumed]);
                         std.debug.assert(sess.pos == self.active_tokens.items.len);
@@ -2603,6 +2832,7 @@ pub const Qwen4ServeEngine = struct {
 
             const step: struct { tok: u32, lp: ?generation.TokenLogprob } = if (can_fast_m1_greedy) blk: {
                 const tok = try sess.decodeStepGreedy(next_tok);
+                logits_src = .sess_logits_buf;
                 if (keep_dflash2_synced) {
                     pending_df_ingest_n = 1;
                 }
@@ -2625,6 +2855,12 @@ pub const Qwen4ServeEngine = struct {
                     .freq_penalty = req.sampling.frequency_penalty,
                 } else null;
                 const tk_res = try sess.decodeStepTopKWithSumExp(next_tok, @max(@as(usize, 2), req_k), req.sampling.temperature, pen_spec_opt);
+                if (pen_spec_opt != null) {
+                    logits_src = .unavailable;
+                } else {
+                    logits_src = .verify_row;
+                    logits_verify_row = 0;
+                }
                 if (keep_dflash2_synced) {
                     pending_df_ingest_n = 1;
                 }
@@ -2658,6 +2894,7 @@ pub const Qwen4ServeEngine = struct {
                     std.debug.assert(sess.pos == self.active_tokens.items.len);
                 }
                 @memcpy(self.logits_scratch, lg);
+                logits_src = .scratch;
                 const s = try sampleFrom(self.allocator, &sampler, self.logits_scratch, &penalty_state, proc_opt, req.return_logprobs, req.top_logprobs);
                 break :blk .{ .tok = s.tok, .lp = s.lp };
             };
@@ -2711,6 +2948,20 @@ pub const Qwen4ServeEngine = struct {
             std.debug.assert(sess.pos == self.active_tokens.items.len);
             // Save decode-end checkpoint without evicting the current turn's prefill-end or tail fallback slots!
             _ = try self.saveActiveCheckpoint(prefill_slot_idx, tail_slot_idx, null);
+        }
+        if (!is_guest and !has_images and stop_reason != .cancelled) {
+            const disk_logits: ?[]const f32 = switch (logits_src) {
+                .scratch => self.logits_scratch,
+                .sess_logits_buf => (sess.logits_buf.asSliceConst(f32) catch null),
+                .verify_row => if (sess.verify_logits_buf) |*vb| blk: {
+                    const sl = vb.asSliceConst(f32) catch break :blk null;
+                    const off = logits_verify_row * vocab_size;
+                    if (off + vocab_size <= sl.len) break :blk sl[off .. off + vocab_size];
+                    break :blk null;
+                } else null,
+                .unavailable => null,
+            };
+            self.maybeSaveDiskCache(sess, disk_logits);
         }
 
         return .{

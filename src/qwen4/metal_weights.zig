@@ -466,6 +466,7 @@ pub const Qwen4MetalWeights = struct {
     engram_host_tables: ?[]const AffineG64HostMatrix = null,
     engram_hash_spec: ?config_mod.EngramHashSpec = null,
     expert_cache: ?*expert_cache_mod.Qwen4ExpertCache = null,
+    model_fingerprint: u64 = 0,
 
     pub fn deinit(self: *Qwen4MetalWeights) void {
         if (self.expert_cache) |ec| {
@@ -606,6 +607,15 @@ pub const Qwen4MetalWeights = struct {
             vis = try qwen38.vision.Qwen38VisionMetalWeights.uploadFromHost(allocator, device, hv, .f16, .shared);
         }
 
+        var syn_flags: u32 = rfrt_io.FLAG_Q4_HINT8_PC;
+        if (ple != null) syn_flags |= rfrt_io.FLAG_Q4_HAS_PLE;
+        if (mtp != null) syn_flags |= rfrt_io.FLAG_Q4_HAS_MTP;
+        if (vis != null) syn_flags |= rfrt_io.FLAG_Q4_HAS_VISION;
+        if (cfg.tie_word_embeddings) syn_flags |= rfrt_io.FLAG_Q4_TIED_EMBEDDINGS;
+        var hdr_raw: [rfrt_io.Q4_HEADER_BYTES]u8 = undefined;
+        rfrt_io.encodeHeaderAndMeta(&cfg, syn_flags, 0, rfrt_io.Q4_HEADER_BYTES, 0, &hdr_raw);
+        const fingerprint = rfrt_io.computeModelFingerprint(0, &hdr_raw);
+
         return .{
             .allocator = allocator,
             .config = cfg,
@@ -618,6 +628,7 @@ pub const Qwen4MetalWeights = struct {
             .vision = vis,
             .engram_host_tables = if (host.ple) |*hp| hp.tables else null,
             .engram_hash_spec = if (cfg.has_ple) config_mod.EngramHashSpec.init(&cfg, 0) else null,
+            .model_fingerprint = fingerprint,
         };
     }
 
@@ -1319,6 +1330,8 @@ pub const Qwen4MetalWeights = struct {
             expert_cache = ec;
         }
 
+        const model_fingerprint = rfrt.header.model_fingerprint;
+
         return .{
             .allocator = allocator,
             .config = cfg,
@@ -1337,6 +1350,7 @@ pub const Qwen4MetalWeights = struct {
             },
             .engram_hash_spec = if (cfg.has_ple) config_mod.EngramHashSpec.init(&cfg, 0) else null,
             .expert_cache = expert_cache,
+            .model_fingerprint = model_fingerprint,
         };
     }
 

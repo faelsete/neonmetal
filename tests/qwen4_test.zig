@@ -5134,3 +5134,568 @@ test "QWEN4-20: QSA Fix A (idx_raw_k tail + rollback/checkpoint) & Fix B (idx_sc
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-21: SSD KV disk cache save/reset/load 0-ULP parity, model_fingerprint isolation, prune TTL/LRU, & Qwen4ServeEngine persistence (0 leaks)" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    const cache_dir = "zig-out/test-kv-disk-cache";
+    const srv_cache_dir = "zig-out/test-kv-disk-cache-srv";
+    const rfrt_a_path = "zig-out/test-kv-disk-a.rfrt";
+    const rfrt_b_path = "zig-out/test-kv-disk-b.rfrt";
+    dir.deleteTree(io, cache_dir) catch {};
+    dir.deleteTree(io, srv_cache_dir) catch {};
+    defer dir.deleteTree(io, cache_dir) catch {};
+    defer dir.deleteTree(io, srv_cache_dir) catch {};
+    defer dir.deleteFile(io, rfrt_a_path) catch {};
+    defer dir.deleteFile(io, rfrt_b_path) catch {};
+
+    {
+        var cfg_a = try makeTinyQwen4Config(allocator);
+        defer cfg_a.deinit();
+        cfg_a.has_mtp = true;
+        cfg_a.max_position_embeddings = 4096;
+
+        var host_a = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg_a, 0xCAFE_2101);
+        defer host_a.deinit();
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, rfrt_a_path, &host_a);
+
+        // Distinct model config B -> distinct model_fingerprint
+        var cfg_b = try makeTinyQwen4Config(allocator);
+        defer cfg_b.deinit();
+        cfg_b.has_mtp = false;
+        cfg_b.max_position_embeddings = 256;
+        var host_b = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg_b, 0xCAFE_2102);
+        defer host_b.deinit();
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, rfrt_b_path, &host_b);
+
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+
+        var weights_a = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, rfrt_a_path);
+        defer weights_a.deinit();
+        var weights_b = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, rfrt_b_path);
+        defer weights_b.deinit();
+
+        try testing.expect(weights_a.model_fingerprint != 0);
+        try testing.expect(weights_a.model_fingerprint != weights_b.model_fingerprint);
+
+        // 0. Verify CLI flags & defaults for `refract serve --kv-cache-*`
+        {
+            const cmd_def = try refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt" });
+            try testing.expect(cmd_def.serve.kv_cache_dir == null);
+            try testing.expectEqual(@as(u32, 7), cmd_def.serve.kv_cache_ttl_days);
+            try testing.expectEqual(@as(u64, 50), cmd_def.serve.kv_cache_max_gib);
+            try testing.expectEqual(@as(usize, 4096), cmd_def.serve.kv_cache_min_tokens);
+
+            const cmd_kv = try refract.cli.parseArgs(&.{
+                "serve",
+                "--model",
+                "m.rfrt",
+                "--kv-cache-dir",
+                cache_dir,
+                "--kv-cache-ttl-days",
+                "14",
+                "--kv-cache-max-gib",
+                "120",
+                "--kv-cache-min-tokens",
+                "8192",
+            });
+            try testing.expectEqualStrings(cache_dir, cmd_kv.serve.kv_cache_dir.?);
+            try testing.expectEqual(@as(u32, 14), cmd_kv.serve.kv_cache_ttl_days);
+            try testing.expectEqual(@as(u64, 120), cmd_kv.serve.kv_cache_max_gib);
+            try testing.expectEqual(@as(usize, 8192), cmd_kv.serve.kv_cache_min_tokens);
+
+            try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--kv-cache-dir", "" }));
+            try testing.expectError(error.InvalidArgument, refract.cli.parseArgs(&.{ "serve", "--model", "m.rfrt", "--kv-cache-max-gib", "0" }));
+        }
+
+        // 1. 0-ULP save -> reset -> load parity across QSA (block + non-4-aligned tail + capacity growth), GDN, PLE, and MTP
+        var sess_ref = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &weights_a, .{
+            .max_seq = 256,
+            .initial_kv_cap = 32,
+            .max_prefill_chunk = 32,
+            .kv_precision = .i8,
+        });
+        defer sess_ref.deinit();
+        sess_ref.setMtpEnabled(true);
+
+        var sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &weights_a, .{
+            .max_seq = 256,
+            .initial_kv_cap = 32,
+            .max_prefill_chunk = 32,
+            .kv_precision = .i8,
+        });
+        defer sess.deinit();
+        sess.setMtpEnabled(true);
+
+        var full_seq: [48]u32 = undefined;
+        for (&full_seq, 0..) |*p, i| p.* = @intCast((i * 11 + 5) % 110);
+
+        const prefix_len: usize = 37; // 37 > initial_kv_cap (32) AND 37 % 4 == 1 (tests tail + sparse QSA > 16)
+        const ref_prefill_lg = try allocator.dupe(f32, try sess_ref.prefill(full_seq[0..prefix_len]));
+        defer allocator.free(ref_prefill_lg);
+
+        const saved_prefill_lg = try allocator.dupe(f32, try sess.prefill(full_seq[0..prefix_len]));
+        defer allocator.free(saved_prefill_lg);
+        try testing.expectEqualSlices(u32, @ptrCast(ref_prefill_lg), @ptrCast(saved_prefill_lg));
+
+        const save_37 = try qwen4.kv_disk_cache.save(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            &sess,
+            full_seq[0..prefix_len],
+            .{ .logits = saved_prefill_lg },
+        );
+        try testing.expectEqual(prefix_len, save_37.seq_len);
+
+        // Verify no `.tmp.` files remain in cache_dir
+        {
+            var cdir = try dir.openDir(io, cache_dir, .{ .iterate = true });
+            defer cdir.close(io);
+            var it = cdir.iterate();
+            while (try it.next(io)) |entry| {
+                try testing.expect(!std.mem.startsWith(u8, entry.name, ".tmp."));
+            }
+        }
+
+        // Poison session with reset() + different tokens before restoring from disk
+        try sess.reset();
+        const noise_prompt = [_]u32{ 91, 92, 93, 94, 95 };
+        _ = try sess.prefill(&noise_prompt);
+        try sess.reset();
+
+        var match_37 = (try qwen4.kv_disk_cache.findBestMatch(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            .i8,
+            full_seq[0..44],
+            .{},
+        )) orelse return error.TestUnexpectedResult;
+        defer match_37.deinit(allocator);
+        try testing.expectEqual(prefix_len, match_37.match_len);
+        try testing.expect(match_37.has_logits);
+
+        const loaded_logits = try allocator.alloc(f32, weights_a.config.vocab_size);
+        defer allocator.free(loaded_logits);
+        const load_res = try qwen4.kv_disk_cache.load(allocator, io, match_37.file_path, &sess, .{
+            .expected_fingerprint = weights_a.model_fingerprint,
+            .logits_out = loaded_logits,
+        });
+        try testing.expectEqual(prefix_len, load_res.seq_len);
+        try testing.expectEqual(prefix_len, sess.pos);
+        try testing.expect(sess.kv_cap >= prefix_len);
+        try testing.expect(load_res.loaded_logits);
+        // 0-ULP bit-exact restored prefill logits
+        try testing.expectEqualSlices(u32, @ptrCast(ref_prefill_lg), @ptrCast(loaded_logits));
+
+        // Continue with chunked tail prefill + decodeStep + decodeStepGreedy + MTP draft -> 0-ULP!
+        const tail_ref = try allocator.dupe(f32, try sess_ref.prefill(full_seq[prefix_len..42]));
+        defer allocator.free(tail_ref);
+        const tail_got = try allocator.dupe(f32, try sess.prefill(full_seq[prefix_len..42]));
+        defer allocator.free(tail_got);
+        try testing.expectEqualSlices(u32, @ptrCast(tail_ref), @ptrCast(tail_got));
+
+        for (42..46) |ti| {
+            const dec_ref = try allocator.dupe(f32, try sess_ref.decodeStep(full_seq[ti]));
+            defer allocator.free(dec_ref);
+            const dec_got = try allocator.dupe(f32, try sess.decodeStep(full_seq[ti]));
+            defer allocator.free(dec_got);
+            try testing.expectEqualSlices(u32, @ptrCast(dec_ref), @ptrCast(dec_got));
+        }
+
+        const g_ref = try sess_ref.decodeStepGreedy(full_seq[46]);
+        const g_got = try sess.decodeStepGreedy(full_seq[46]);
+        try testing.expectEqual(g_ref, g_got);
+
+        const mtp_ref = try sess_ref.mtpDraftStepGreedy(&.{}, g_ref, false);
+        const mtp_got = try sess.mtpDraftStepGreedy(&.{}, g_got, false);
+        try testing.expectEqual(mtp_ref.token_id, mtp_got.token_id);
+        try testing.expectEqual(@as(u32, @bitCast(mtp_ref.prob)), @as(u32, @bitCast(mtp_got.prob)));
+
+        // 2. Longest exact prefix match + model_fingerprint isolation
+        try sess.reset();
+        _ = try sess.prefill(full_seq[0..17]);
+        const save_17 = try qwen4.kv_disk_cache.save(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            &sess,
+            full_seq[0..17],
+            .{},
+        );
+        try sess.reset();
+        _ = try sess.prefill(full_seq[0..29]);
+        const save_29 = try qwen4.kv_disk_cache.save(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            &sess,
+            full_seq[0..29],
+            .{},
+        );
+
+        // Divergent 39-token prefix (mutates token 20) must NOT match `full_seq`!
+        var alt_seq = full_seq;
+        alt_seq[20] ^= 1;
+        try sess.reset();
+        _ = try sess.prefill(alt_seq[0..39]);
+        _ = try qwen4.kv_disk_cache.save(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            &sess,
+            alt_seq[0..39],
+            .{},
+        );
+
+        // Querying 44 tokens picks 37 (ignoring 17, 29, and divergent 39)
+        var m_best44 = (try qwen4.kv_disk_cache.findBestMatch(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            .i8,
+            full_seq[0..44],
+            .{},
+        )) orelse return error.TestUnexpectedResult;
+        defer m_best44.deinit(allocator);
+        try testing.expectEqual(@as(usize, 37), m_best44.match_len);
+
+        // Querying 25 tokens picks 17 (cannot rewind 29 or 37!)
+        var m_best25 = (try qwen4.kv_disk_cache.findBestMatch(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            .i8,
+            full_seq[0..25],
+            .{},
+        )) orelse return error.TestUnexpectedResult;
+        defer m_best25.deinit(allocator);
+        try testing.expectEqual(@as(usize, 17), m_best25.match_len);
+
+        // Fingerprint isolation: model B must NOT see model A's files, and load rejects mismatch
+        try testing.expect((try qwen4.kv_disk_cache.findBestMatch(
+            allocator,
+            io,
+            cache_dir,
+            weights_b.model_fingerprint,
+            .i8,
+            full_seq[0..44],
+            .{},
+        )) == null);
+        try testing.expectError(
+            error.ModelMismatch,
+            qwen4.kv_disk_cache.load(allocator, io, m_best44.file_path, &sess, .{
+                .expected_fingerprint = weights_b.model_fingerprint,
+            }),
+        );
+
+        // 3. Prune (TTL expiration + LRU max_bytes eviction + load updating mtime)
+        const now_sec: i64 = std.Io.Clock.real.now(io).toSeconds();
+        const tsFromSec = struct {
+            fn call(sec: i64) std.Io.Timestamp {
+                return std.Io.Timestamp.fromNanoseconds(@as(i96, sec) * std.time.ns_per_s);
+            }
+        }.call;
+        {
+            var cdir = try dir.openDir(io, cache_dir, .{});
+            defer cdir.close(io);
+            // Make 17 older than 37, then verify load() touches mtime of 17 back to ~now
+            var f17 = try cdir.openFile(io, &save_17.file_name, .{ .mode = .read_only });
+            try f17.setTimestamps(io, .{
+                .access_timestamp = .{ .new = tsFromSec(now_sec - 500) },
+                .modify_timestamp = .{ .new = tsFromSec(now_sec - 500) },
+            });
+            f17.close(io);
+
+            const load17 = try qwen4.kv_disk_cache.load(allocator, io, m_best25.file_path, &sess, .{});
+            try testing.expectEqual(@as(usize, 17), load17.seq_len);
+
+            var f17_after = try cdir.openFile(io, &save_17.file_name, .{ .mode = .read_only });
+            defer f17_after.close(io);
+            const st17 = try f17_after.stat(io);
+            try testing.expect(st17.mtime.toSeconds() >= now_sec - 5);
+
+            // Expire 29 via TTL (8 days old) and mark divergent 39 slightly older than 37
+            var f29 = try cdir.openFile(io, &save_29.file_name, .{ .mode = .read_only });
+            try f29.setTimestamps(io, .{
+                .access_timestamp = .{ .new = tsFromSec(now_sec - 8 * 86400) },
+                .modify_timestamp = .{ .new = tsFromSec(now_sec - 8 * 86400) },
+            });
+            f29.close(io);
+
+            const div_hex = qwen4.kv_disk_cache.computePrefixHashHex(weights_a.model_fingerprint, .i8, alt_seq[0..39]);
+            const div_name = qwen4.kv_disk_cache.formatCacheFileName(&div_hex);
+            var fdiv = try cdir.openFile(io, &div_name, .{ .mode = .read_only });
+            try fdiv.setTimestamps(io, .{
+                .access_timestamp = .{ .new = tsFromSec(now_sec - 600) },
+                .modify_timestamp = .{ .new = tsFromSec(now_sec - 600) },
+            });
+            fdiv.close(io);
+
+            // Keep 17 older than 37 for LRU quota test
+            var f17_lru = try cdir.openFile(io, &save_17.file_name, .{ .mode = .read_only });
+            try f17_lru.setTimestamps(io, .{
+                .access_timestamp = .{ .new = tsFromSec(now_sec - 300) },
+                .modify_timestamp = .{ .new = tsFromSec(now_sec - 300) },
+            });
+            f17_lru.close(io);
+
+            var f37_lru = try cdir.openFile(io, &save_37.file_name, .{ .mode = .read_only });
+            try f37_lru.setTimestamps(io, .{
+                .access_timestamp = .{ .new = tsFromSec(now_sec - 5) },
+                .modify_timestamp = .{ .new = tsFromSec(now_sec - 5) },
+            });
+            f37_lru.close(io);
+        }
+
+        const ttl_res = try qwen4.kv_disk_cache.prune(allocator, io, cache_dir, 7, std.math.maxInt(u64));
+        try testing.expectEqual(@as(usize, 1), ttl_res.deleted_ttl);
+        try testing.expectEqual(@as(usize, 3), ttl_res.files_remaining);
+
+        // Enforce quota equal to size of `save_37` -> evicts oldest (`alt_39` and `17`), retains newest `37`!
+        const quota_res = try qwen4.kv_disk_cache.prune(allocator, io, cache_dir, 7, save_37.bytes_written);
+        try testing.expectEqual(@as(usize, 2), quota_res.deleted_quota);
+        try testing.expectEqual(@as(usize, 1), quota_res.files_remaining);
+        try testing.expect(quota_res.bytes_remaining <= save_37.bytes_written);
+
+        var m_surv = (try qwen4.kv_disk_cache.findBestMatch(
+            allocator,
+            io,
+            cache_dir,
+            weights_a.model_fingerprint,
+            .i8,
+            full_seq[0..44],
+            .{},
+        )) orelse return error.TestUnexpectedResult;
+        defer m_surv.deinit(allocator);
+        try testing.expectEqual(@as(usize, 37), m_surv.match_len);
+
+        // 4. Qwen4ServeEngine end-to-end persistence across restart + throttling + 0-ULP parity
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            toks: std.ArrayList(u32) = .empty,
+            fn push(ctx: *anyopaque, tok: u32, _: ?refract.generation.TokenLogprob) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.toks.append(self.alloc, tok);
+            }
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        var turn2_prompt: std.ArrayList(u32) = .empty;
+        defer turn2_prompt.deinit(allocator);
+        var turn3_prompt: std.ArrayList(u32) = .empty;
+        defer turn3_prompt.deinit(allocator);
+        var turn4_prompt: std.ArrayList(u32) = .empty;
+        defer turn4_prompt.deinit(allocator);
+
+        const countRfkvFiles = struct {
+            fn call(d: std.Io.Dir, io_arg: std.Io, path: []const u8) !usize {
+                var sdir = try d.openDir(io_arg, path, .{ .iterate = true });
+                defer sdir.close(io_arg);
+                var n: usize = 0;
+                var it = sdir.iterate();
+                while (try it.next(io_arg)) |entry| {
+                    if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".rfkv")) n += 1;
+                }
+                return n;
+            }
+        }.call;
+
+        {
+            var eng1 = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_a_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 512,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .kv_cache_dir = srv_cache_dir,
+                .kv_cache_ttl_days = 7,
+                .kv_cache_max_gib = 1,
+                .kv_cache_min_tokens = 24,
+            });
+            defer eng1.destroy();
+
+            var s1 = Sink{ .alloc = allocator };
+            defer s1.toks.deinit(allocator);
+            const out1 = try eng1.runRequest(.{
+                .prompt = full_seq[0..29],
+                .max_new_tokens = 4,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s1), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 0), out1.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 4), out1.tokens_emitted);
+
+            // Turn 2 grows by only 5 tokens (< 2048) -> MUST throttle (no extra `.rfkv` written!)
+            // Note: s1.toks[0..3] were fed into sess to produce s1.toks[3], so active_tokens == full_seq[0..29] ++ s1.toks[0..3] (32 tokens)
+            try turn2_prompt.appendSlice(allocator, full_seq[0..29]);
+            try turn2_prompt.appendSlice(allocator, s1.toks.items[0..3]);
+            try turn2_prompt.appendSlice(allocator, &.{ 51, 52, 53, 54, 55 });
+
+            var s2 = Sink{ .alloc = allocator };
+            defer s2.toks.deinit(allocator);
+            const out2 = try eng1.runRequest(.{
+                .prompt = turn2_prompt.items,
+                .max_new_tokens = 2,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s2), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 32), out2.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 1), try countRfkvFiles(dir, io, srv_cache_dir));
+
+            // Turn 3 grows by >= 2048 tokens -> MUST trigger a new disk save (2 `.rfkv` files)!
+            try turn3_prompt.appendSlice(allocator, turn2_prompt.items);
+            try turn3_prompt.appendSlice(allocator, s2.toks.items[0..1]);
+            for (0..2060) |k| {
+                try turn3_prompt.append(allocator, @intCast((k * 13 + 7) % 105));
+            }
+            var s2b = Sink{ .alloc = allocator };
+            defer s2b.toks.deinit(allocator);
+            const out2b = try eng1.runRequest(.{
+                .prompt = turn3_prompt.items,
+                .max_new_tokens = 2,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s2b), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 38), out2b.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 2), try countRfkvFiles(dir, io, srv_cache_dir));
+
+            try turn4_prompt.appendSlice(allocator, turn3_prompt.items);
+            try turn4_prompt.appendSlice(allocator, s2b.toks.items[0..1]);
+            try turn4_prompt.appendSlice(allocator, &.{ 61, 62, 63 });
+        }
+
+        // Restart into brand-new engine2 pointing to `srv_cache_dir`:
+        // - `turn2_prompt` hits Turn 1's 32-token SSD file
+        // - `turn4_prompt` hits Turn 3's 2099-token SSD file
+        var s3 = Sink{ .alloc = allocator };
+        defer s3.toks.deinit(allocator);
+        var s4 = Sink{ .alloc = allocator };
+        defer s4.toks.deinit(allocator);
+        {
+            var eng2 = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_a_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 512,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+                .kv_cache_dir = srv_cache_dir,
+                .kv_cache_ttl_days = 7,
+                .kv_cache_max_gib = 1,
+                .kv_cache_min_tokens = 24,
+            });
+            defer eng2.destroy();
+
+            const out3 = try eng2.runRequest(.{
+                .prompt = turn2_prompt.items,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s3), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 32), out3.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 6), out3.tokens_emitted);
+
+            const out4 = try eng2.runRequest(.{
+                .prompt = turn4_prompt.items,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s4), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(turn3_prompt.items.len + 1, out4.cached_prompt_tokens);
+            try testing.expectEqual(@as(usize, 6), out4.tokens_emitted);
+        }
+
+        // Compare against uncached fresh reference engine -> bit-exact same generated tokens!
+        var s_ref = Sink{ .alloc = allocator };
+        defer s_ref.toks.deinit(allocator);
+        var s_ref4 = Sink{ .alloc = allocator };
+        defer s_ref4.toks.deinit(allocator);
+        {
+            var ref_eng = try refract.serve.Qwen4ServeEngine.create(allocator, &device, dir, io, rfrt_a_path, .{
+                .max_context_tokens = 4096,
+                .prefill_chunk = 512,
+                .kv_precision = .i8,
+                .draft_mode = .none,
+            });
+            defer ref_eng.destroy();
+
+            const out_ref = try ref_eng.runRequest(.{
+                .prompt = turn2_prompt.items,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_ref), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(@as(usize, 0), out_ref.cached_prompt_tokens);
+            try testing.expectEqualSlices(u32, s_ref.toks.items, s3.toks.items);
+
+            // Replay Turn 3 on `ref_eng` (pure RAM, no SSD cache) then Turn 4 -> exact 0-ULP match with `eng2` SSD load!
+            var s_ref3 = Sink{ .alloc = allocator };
+            defer s_ref3.toks.deinit(allocator);
+            _ = try ref_eng.runRequest(.{
+                .prompt = turn3_prompt.items,
+                .max_new_tokens = 2,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_ref3), .push_fn = Sink.push },
+                .io = io,
+            });
+
+            const out_ref4 = try ref_eng.runRequest(.{
+                .prompt = turn4_prompt.items,
+                .max_new_tokens = 6,
+                .sampling = .{ .mode = .greedy },
+                .ignore_eos = true,
+                .cancel_requested = &cancel,
+                .server_stopping = &stop_srv,
+                .emitter = .{ .ctx = @ptrCast(&s_ref4), .push_fn = Sink.push },
+                .io = io,
+            });
+            try testing.expectEqual(turn3_prompt.items.len + 1, out_ref4.cached_prompt_tokens);
+            try testing.expectEqualSlices(u32, s_ref4.toks.items, s4.toks.items);
+        }
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}

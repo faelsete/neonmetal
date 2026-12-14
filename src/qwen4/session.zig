@@ -67,7 +67,7 @@ const MultimodalChunkSpec = struct {
     mtp_pos_thw: ?BufferSlice = null,
 };
 
-const GdnLayerState = struct {
+pub const GdnLayerState = struct {
     conv_state: [3]Buffer, // triple-buffered [(K-1), conv_dim] f32 for race-free fused conv+step on M=1 & M=2 ping-pong
     ssm_state: [2]Buffer, // double-buffered [n_v, dk, dv] f32
     conv_active: u8 = 0,
@@ -88,7 +88,7 @@ const GdnLayerState = struct {
         return .{ .conv_state = .{ cs0, cs1, cs2 }, .ssm_state = .{ ss0, ss1 }, .conv_active = 0, .ssm_active = 0 };
     }
 
-    inline fn curConv(self: *GdnLayerState) *Buffer {
+    pub inline fn curConv(self: *GdnLayerState) *Buffer {
         return &self.conv_state[self.conv_active];
     }
 
@@ -100,7 +100,7 @@ const GdnLayerState = struct {
         return &self.conv_state[(self.conv_active + 2) % 3];
     }
 
-    inline fn curSsm(self: *GdnLayerState) *Buffer {
+    pub inline fn curSsm(self: *GdnLayerState) *Buffer {
         return &self.ssm_state[self.ssm_active];
     }
 
@@ -117,7 +117,7 @@ const GdnLayerState = struct {
     }
 };
 
-const QsaLayerState = struct {
+pub const QsaLayerState = struct {
     kv_precision: KvPrecision,
     padded_seq: usize,
     max_blocks: usize,
@@ -173,11 +173,11 @@ const QsaLayerState = struct {
         };
     }
 
-    inline fn curTail(self: *QsaLayerState) *Buffer {
+    pub inline fn curTail(self: *QsaLayerState) *Buffer {
         return &self.idx_raw_k_tail[self.tail_active];
     }
 
-    inline fn curTailConst(self: *const QsaLayerState) *const Buffer {
+    pub inline fn curTailConst(self: *const QsaLayerState) *const Buffer {
         return &self.idx_raw_k_tail[self.tail_active];
     }
 
@@ -196,7 +196,7 @@ const QsaLayerState = struct {
     }
 };
 
-const LayerState = union(config_mod.LayerType) {
+pub const LayerState = union(config_mod.LayerType) {
     linear_attention: GdnLayerState,
     full_attention: QsaLayerState,
 
@@ -1439,7 +1439,7 @@ pub const Qwen4MetalSession = struct {
         self.fast_kernels.deinit();
     }
 
-    inline fn curPleConv(self: *Qwen4MetalSession) ?*Buffer {
+    pub inline fn curPleConv(self: *Qwen4MetalSession) ?*Buffer {
         if (self.ple_conv_state) |*arr| return &arr[self.ple_active];
         return null;
     }
@@ -1583,7 +1583,7 @@ pub const Qwen4MetalSession = struct {
         }
     }
 
-    inline fn activeLastHyper(self: *const Qwen4MetalSession) *const Buffer {
+    pub inline fn activeLastHyper(self: *const Qwen4MetalSession) *const Buffer {
         if (self.last_hyper_override_row0) {
             if (self.verify_pre_mixer_hyper) |*vh| return vh;
         }
@@ -1654,6 +1654,51 @@ pub const Qwen4MetalSession = struct {
         if (self.kv_cap > self.initial_kv_cap *| 4) {
             try self.shrinkQsaToInitialCapacity();
         }
+    }
+
+    /// Resets transient session state and ensures QSA capacity for `needed_seq` before
+    /// loading a persisted SSD KV cache snapshot directly into Metal buffers.
+    pub fn prepareForDiskLoad(self: *Qwen4MetalSession, needed_seq: usize) !void {
+        try self.waitInFlightPrefill();
+        self.pos = 0;
+        self.mtp_pos = 0;
+        self.mrope_pos_offset = 0;
+        self.ple_active = 0;
+        self.ple_emb_idx = 0;
+        self.tok_buf_idx = 0;
+        self.tap_last_rows = 0;
+        self.last_hyper_override_row0 = false;
+        self.pending_commit_replay = null;
+        @memset(&self.ple_prev, self.weights.config.eos_token_id);
+        if (self.verify_snap) |*vs| {
+            vs.valid = false;
+            vs.ping_pong_m2 = false;
+            vs.ping_pong_multi = false;
+            vs.cap_active = 0;
+        }
+        for (&self.prefix_ckpts) |*ck_opt| {
+            if (ck_opt.*) |*ck| ck.valid = false;
+        }
+        for (self.layer_states) |*st| {
+            switch (st.*) {
+                .linear_attention => |*g| {
+                    g.conv_active = 0;
+                    g.ssm_active = 0;
+                    @memset(try g.conv_state[1].asBytesMut(), 0);
+                    @memset(try g.conv_state[2].asBytesMut(), 0);
+                    @memset(try g.ssm_state[1].asBytesMut(), 0);
+                },
+                .full_attention => |*q| q.tail_active = 0,
+            }
+        }
+        if (self.mtp_qsa_state) |*q| q.tail_active = 0;
+        if (self.ple_conv_state) |*arr| {
+            @memset(try arr[1].asBytesMut(), 0);
+        }
+        if (self.kv_cap > self.initial_kv_cap *| 4 and needed_seq <= self.initial_kv_cap) {
+            try self.shrinkQsaToInitialCapacity();
+        }
+        try self.ensureQsaCapacity(needed_seq);
     }
 
     fn shrinkQsaToInitialCapacity(self: *Qwen4MetalSession) MetalError!void {
