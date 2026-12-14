@@ -182,6 +182,19 @@ static inline uchar nf4_quantize_nibble(float v) {
     }
 }
 
+static inline void unpack_nf4_u32(uint w, thread float4& w0, thread float4& w1) {
+    w0 = float4(
+        HINT4L_NF4_F32[ w        & 0xFu],
+        HINT4L_NF4_F32[(w >>  4) & 0xFu],
+        HINT4L_NF4_F32[(w >>  8) & 0xFu],
+        HINT4L_NF4_F32[(w >> 12) & 0xFu]);
+    w1 = float4(
+        HINT4L_NF4_F32[(w >> 16) & 0xFu],
+        HINT4L_NF4_F32[(w >> 20) & 0xFu],
+        HINT4L_NF4_F32[(w >> 24) & 0xFu],
+        HINT4L_NF4_F32[(w >> 28) & 0xFu]);
+}
+
 // Fast 8-element dot product: 2 x float4 against 8 packed NF4 nibbles in 1 uint (4 bytes).
 static inline float dot_f32x8_nf4_u32(float4 xv0, float4 xv1, uint w) {
     const float4 w0 = float4(
@@ -7813,6 +7826,11 @@ kernel void qwen4_moe_gate_up_silu_dedup_h4l(
         const uint m2 = fast_div_topk(sl2, p.top_k);
         const uint m3 = fast_div_topk(sl3, p.top_k);
 
+        device const float4* xm0 = reinterpret_cast<device const float4*>(x_rot + (ulong)m0 * (ulong)p.d);
+        device const float4* xm1 = reinterpret_cast<device const float4*>(x_rot + (ulong)m1 * (ulong)p.d);
+        device const float4* xm2 = reinterpret_cast<device const float4*>(x_rot + (ulong)m2 * (ulong)p.d);
+        device const float4* xm3 = reinterpret_cast<device const float4*>(x_rot + (ulong)m3 * (ulong)p.d);
+
         float g0_0 = 0.0f, u0_0 = 0.0f, g1_0 = 0.0f, u1_0 = 0.0f;
         float g0_1 = 0.0f, u0_1 = 0.0f, g1_1 = 0.0f, u1_1 = 0.0f;
         float g0_2 = 0.0f, u0_2 = 0.0f, g1_2 = 0.0f, u1_2 = 0.0f;
@@ -7831,22 +7849,62 @@ kernel void qwen4_moe_gate_up_silu_dedup_h4l(
                 const float su1 = has_r1 ? up_s[s_off + r1] : 0.0f;
                 const uint x_off = (bg << 6) + (lane_in_blk << 3);
 
-#define DEDUP_GU2R_H4L(COND, MI, AG0, AU0, AG1, AU1) \
-                if (COND) { \
-                    device const float4* xm = reinterpret_cast<device const float4*>(x_rot + (ulong)(MI) * (ulong)p.d); \
-                    float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f; \
-                    { const float4 xv0 = xm[x_off + 0u], xv1 = xm[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } } \
-                    { const float4 xv0 = xm[x_off + 2u], xv1 = xm[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } } \
-                    { const float4 xv0 = xm[x_off + 4u], xv1 = xm[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } } \
-                    { const float4 xv0 = xm[x_off + 6u], xv1 = xm[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } } \
-                    AG0 = fma(dg0, sg0, AG0); AU0 = fma(du0, su0, AU0); \
-                    if (has_r1) { AG1 = fma(dg1, sg1, AG1); AU1 = fma(du1, su1, AU1); } \
+#define UNPACK_DOT_4M(W_U32, OFF0, OFF1, D0, D1, D2, D3) \
+                { \
+                    float4 wa, wb; \
+                    unpack_nf4_u32((W_U32), wa, wb); \
+                    (D0) += dot(xm0[x_off + (OFF0)], wa) + dot(xm0[x_off + (OFF1)], wb); \
+                    if (hs1) (D1) += dot(xm1[x_off + (OFF0)], wa) + dot(xm1[x_off + (OFF1)], wb); \
+                    if (hs2) (D2) += dot(xm2[x_off + (OFF0)], wa) + dot(xm2[x_off + (OFF1)], wb); \
+                    if (hs3) (D3) += dot(xm3[x_off + (OFF0)], wa) + dot(xm3[x_off + (OFF1)], wb); \
                 }
-                DEDUP_GU2R_H4L(true, m0, g0_0, u0_0, g1_0, u1_0);
-                DEDUP_GU2R_H4L(hs1,  m1, g0_1, u0_1, g1_1, u1_1);
-                DEDUP_GU2R_H4L(hs2,  m2, g0_2, u0_2, g1_2, u1_2);
-                DEDUP_GU2R_H4L(hs3,  m3, g0_3, u0_3, g1_3, u1_3);
-#undef DEDUP_GU2R_H4L
+                {
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    UNPACK_DOT_4M(wg0.x, 0u, 1u, d0, d1, d2, d3);
+                    UNPACK_DOT_4M(wg0.y, 2u, 3u, d0, d1, d2, d3);
+                    UNPACK_DOT_4M(wg0.z, 4u, 5u, d0, d1, d2, d3);
+                    UNPACK_DOT_4M(wg0.w, 6u, 7u, d0, d1, d2, d3);
+                    g0_0 = fma(d0, sg0, g0_0);
+                    if (hs1) g0_1 = fma(d1, sg0, g0_1);
+                    if (hs2) g0_2 = fma(d2, sg0, g0_2);
+                    if (hs3) g0_3 = fma(d3, sg0, g0_3);
+                }
+                {
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                    UNPACK_DOT_4M(wu0.x, 0u, 1u, d0, d1, d2, d3);
+                    UNPACK_DOT_4M(wu0.y, 2u, 3u, d0, d1, d2, d3);
+                    UNPACK_DOT_4M(wu0.z, 4u, 5u, d0, d1, d2, d3);
+                    UNPACK_DOT_4M(wu0.w, 6u, 7u, d0, d1, d2, d3);
+                    u0_0 = fma(d0, su0, u0_0);
+                    if (hs1) u0_1 = fma(d1, su0, u0_1);
+                    if (hs2) u0_2 = fma(d2, su0, u0_2);
+                    if (hs3) u0_3 = fma(d3, su0, u0_3);
+                }
+                if (has_r1) {
+                    {
+                        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                        UNPACK_DOT_4M(wg1.x, 0u, 1u, d0, d1, d2, d3);
+                        UNPACK_DOT_4M(wg1.y, 2u, 3u, d0, d1, d2, d3);
+                        UNPACK_DOT_4M(wg1.z, 4u, 5u, d0, d1, d2, d3);
+                        UNPACK_DOT_4M(wg1.w, 6u, 7u, d0, d1, d2, d3);
+                        g1_0 = fma(d0, sg1, g1_0);
+                        if (hs1) g1_1 = fma(d1, sg1, g1_1);
+                        if (hs2) g1_2 = fma(d2, sg1, g1_2);
+                        if (hs3) g1_3 = fma(d3, sg1, g1_3);
+                    }
+                    {
+                        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                        UNPACK_DOT_4M(wu1.x, 0u, 1u, d0, d1, d2, d3);
+                        UNPACK_DOT_4M(wu1.y, 2u, 3u, d0, d1, d2, d3);
+                        UNPACK_DOT_4M(wu1.z, 4u, 5u, d0, d1, d2, d3);
+                        UNPACK_DOT_4M(wu1.w, 6u, 7u, d0, d1, d2, d3);
+                        u1_0 = fma(d0, su1, u1_0);
+                        if (hs1) u1_1 = fma(d1, su1, u1_1);
+                        if (hs2) u1_2 = fma(d2, su1, u1_2);
+                        if (hs3) u1_3 = fma(d3, su1, u1_3);
+                    }
+                }
+#undef UNPACK_DOT_4M
             }
         }
 #define DEDUP_GU2R_H4L_WR(COND, SL, AG0, AU0, AG1, AU1) \
@@ -9756,9 +9814,11 @@ kernel void qwen4_moe_down_inject_dedup_m3to4_h4l_f16(
     }
 
     // 2. Deduplicated routed experts (HINT4L NF4_I8 B256)
+    // Use 16 lanes per 256-element block (2 blocks/iter -> 100% of all 32 SIMD lanes active for moe_ff=512!)
+    // + register-file simd_shuffle LUT + unpack-once across shared tokens.
     const uint n_uniq = unique_meta[0];
-    const uint lane_in_blk = simd_lane & 7u;
-    const uint blk_q = simd_lane >> 3;
+    const uint lane_in_blk = simd_lane & 15u;
+    const uint blk_half = simd_lane >> 4;
     const ulong packed_ff = (ulong)(p.moe_ff >> 1);
 
 #define ACC_PRED_M34_H4L(MI, V0, V1) \
@@ -9781,19 +9841,27 @@ kernel void qwen4_moe_down_inject_dedup_m3to4_h4l_f16(
         const uint e = unique_meta[1u + u];
         const ulong exp_w_base = (ulong)e * (ulong)p.d * packed_ff;
         const ulong exp_s_base = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
-        device const uint4* dw0 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r0 * packed_ff);
-        device const uint4* dw1 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r1 * packed_ff);
+        device const uint2* dw0 = reinterpret_cast<device const uint2*>(down_w + exp_w_base + (ulong)r0 * packed_ff);
+        device const uint2* dw1 = reinterpret_cast<device const uint2*>(down_w + exp_w_base + (ulong)r1 * packed_ff);
 
-        for (uint g = 0u; g < p.ff_blocks; g += 4u) {
-            const uint bg = g + blk_q;
+        for (uint g = 0u; g < p.ff_blocks; g += 2u) {
+            const uint bg = g + blk_half;
             if (bg < p.ff_blocks) {
-                const uint w_idx = (bg << 3) + lane_in_blk;
-                const uint a_off = (bg << 5) + (lane_in_blk << 2);
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                const uint a_off = (bg << 5) + (lane_in_blk << 1);
                 const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.d;
-                const uint4 wv0 = dw0[w_idx];
-                const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+                const uint2 wv0 = dw0[w_idx];
+                const uint2 wv1 = has_r1 ? dw1[w_idx] : wv0;
                 const float sc0 = down_s[s_off + r0];
                 const float sc1 = has_r1 ? down_s[s_off + r1] : 0.0f;
+                float4 w0a, w0b, w0c, w0d;
+                unpack_nf4_u32(wv0.x, w0a, w0b);
+                unpack_nf4_u32(wv0.y, w0c, w0d);
+                float4 w1a = float4(0.0f), w1b = float4(0.0f), w1c = float4(0.0f), w1d = float4(0.0f);
+                if (has_r1) {
+                    unpack_nf4_u32(wv1.x, w1a, w1b);
+                    unpack_nf4_u32(wv1.y, w1c, w1d);
+                }
                 ulong rem = unique_masks[u];
                 while (rem != 0ul) {
                     const uint sl = (uint)ctz(rem);
@@ -9801,8 +9869,14 @@ kernel void qwen4_moe_down_inject_dedup_m3to4_h4l_f16(
                     const uint mi = fast_div_topk(sl, p.top_k);
                     const float wt = topk_w[sl];
                     device const uint4* am = reinterpret_cast<device const uint4*>(moe_act_rot + (ulong)sl * (ulong)p.moe_ff);
-                    const float d0 = dot_f16x32_nf4_u4(am, a_off, wv0);
-                    const float d1 = has_r1 ? dot_f16x32_nf4_u4(am, a_off, wv1) : 0.0f;
+                    const uint4 a0 = am[a_off + 0u];
+                    const uint4 a1 = am[a_off + 1u];
+                    const float4 xa = float4(as_type<half4>(a0.xy));
+                    const float4 xb = float4(as_type<half4>(a0.zw));
+                    const float4 xc = float4(as_type<half4>(a1.xy));
+                    const float4 xd = float4(as_type<half4>(a1.zw));
+                    const float d0 = dot(xa, w0a) + dot(xb, w0b) + dot(xc, w0c) + dot(xd, w0d);
+                    const float d1 = has_r1 ? (dot(xa, w1a) + dot(xb, w1b) + dot(xc, w1c) + dot(xd, w1d)) : 0.0f;
                     ACC_PRED_M34_H4L(mi, (wt * sc0) * d0, (wt * sc1) * d1);
                 }
             }
