@@ -1379,7 +1379,7 @@ pub const Qwen4ServeEngine = struct {
         const main_len = self.longestValidMainPrefixLen();
         if (main_len < q38p_backend.GUEST_MIN_MAIN_PREFIX) return false;
         const guest_cap = @min(q38p_backend.GUEST_SESSION_MAX_SEQ, self.config.max_context_tokens);
-        if (req.prompt.len >= guest_cap) return false;
+        if (req.prompt.len +| req.max_new_tokens >= guest_cap) return false;
         if (req.prompt.len > q38p_backend.GUEST_MAX_PROMPT_TOKENS) return false;
         if (req.prompt.len * 2 > main_len) return false;
         const match_len = self.bestMainPrefixMatchLen(req.prompt);
