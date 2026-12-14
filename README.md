@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/neonmetal-banner.png" alt="NEONMETAL — Apple Silicon Metal 4 LLM Engine" width="100%" />
+</p>
+
 # NeonMetal
 
 [![macOS 26.0+ Apple Silicon](https://img.shields.io/badge/macOS_26.0%2B-Apple_Silicon-1d1d1f?style=flat-square&logo=apple&logoColor=white)](#requirements)
