@@ -517,6 +517,7 @@ pub const Qwen4KernelLib = struct {
     qsa_prep_k_bf16: Pipeline,
     qsa_indexer_prep: Pipeline,
     qsa_update_block_keys: Pipeline,
+    copy_f16_rows: Pipeline,
     qsa_score_blocks: Pipeline,
     qsa_score_blocks_batched_hd128: Pipeline,
     qsa_score_blocks_nax: ?Pipeline,
@@ -834,6 +835,8 @@ pub const Qwen4KernelLib = struct {
         errdefer qsa_ip.deinit();
         var qsa_ubk = try Pipeline.init(device, &library, "qwen4_qsa_update_block_keys");
         errdefer qsa_ubk.deinit();
+        var copy_f16 = try Pipeline.init(device, &library, "qwen4_copy_f16_rows");
+        errdefer copy_f16.deinit();
         var qsa_sb = try Pipeline.init(device, &library, "qwen4_qsa_score_blocks");
         errdefer qsa_sb.deinit();
         var qsa_sb_batched = try Pipeline.init(device, &library, "qwen4_qsa_score_blocks_batched_hd128");
@@ -1053,6 +1056,7 @@ pub const Qwen4KernelLib = struct {
             .qsa_prep_k_bf16 = qsa_pk,
             .qsa_indexer_prep = qsa_ip,
             .qsa_update_block_keys = qsa_ubk,
+            .copy_f16_rows = copy_f16,
             .qsa_score_blocks = qsa_sb,
             .qsa_score_blocks_batched_hd128 = qsa_sb_batched,
             .qsa_score_blocks_nax = qsa_sb_nax,
@@ -1140,6 +1144,7 @@ pub const Qwen4KernelLib = struct {
         if (self.qsa_score_blocks_nax) |*p| p.deinit();
         self.qsa_score_blocks_batched_hd128.deinit();
         self.qsa_score_blocks.deinit();
+        self.copy_f16_rows.deinit();
         self.qsa_update_block_keys.deinit();
         self.qsa_indexer_prep.deinit();
         self.qsa_prep_k_bf16.deinit();
@@ -5342,6 +5347,32 @@ pub const Qwen4KernelLib = struct {
             .{ 32, 1, 1 },
             &.{ idx_qk.binding(0), q_norm.binding(1), iq_out.binding(2), raw_k_cache.binding(3), pos_slice.binding(4) },
             &.{BytesBinding.fromValue(QsaIndexerParams, &params, 5)},
+        );
+    }
+
+    pub fn encodeCopyF16Rows(
+        self: *const Qwen4KernelLib,
+        enc: *ComputeEncoder,
+        src: BufferSlice,
+        dst: BufferSlice,
+        src_row_off: usize,
+        dst_row_off: usize,
+        n_rows: usize,
+        row_elems: usize,
+    ) MetalError!void {
+        if (n_rows == 0 or row_elems == 0) return;
+        const params = [4]u32{
+            @intCast(src_row_off),
+            @intCast(dst_row_off),
+            @intCast(n_rows),
+            @intCast(row_elems),
+        };
+        try enc.dispatchThreadgroups(
+            &self.copy_f16_rows,
+            .{ 1, @intCast(n_rows), 1 },
+            .{ 32, 1, 1 },
+            &.{ src.binding(0), dst.binding(1) },
+            &.{BytesBinding.fromValue([4]u32, &params, 2)},
         );
     }
 

@@ -4935,3 +4935,202 @@ test "QWEN4-19: Native official HF BF16 conversion with HINT4L MoE + HINT8-PC tr
 
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
+
+test "QWEN4-20: QSA Fix A (idx_raw_k tail + rollback/checkpoint) & Fix B (idx_scores_buf 256-tile) 0-ULP parity" {
+    const allocator = testing.allocator;
+    const io = testing.io;
+    const dir = std.Io.Dir.cwd();
+
+    var device = metal.Device.initDefault() catch return error.SkipZigTest;
+    defer device.deinit();
+    const live_before = device.accounting.live_buffer_count;
+
+    {
+        var q4_k = try qwen4.Qwen4KernelLib.init(&device);
+        defer q4_k.deinit();
+
+        // 1. Kernel-level 0-ULP check for QSA score+select tiling (M=259 -> 224 + 35 vs untiled M=259)
+        const m_total: usize = 259;
+        const pos_off: usize = 17;
+        const kv_len: usize = pos_off + m_total;
+        const idx_nh: usize = 4;
+        const idx_hd: usize = 128;
+        const r: usize = 4;
+        const block_topk: usize = 16;
+        const max_complete: usize = kv_len / r;
+        const max_sel: usize = block_topk + 1;
+
+        var iq_buf = try device.allocShared(m_total * idx_nh * idx_hd * @sizeOf(f32));
+        defer iq_buf.deinit();
+        var bk_buf = try device.allocShared(max_complete * idx_hd * @sizeOf(f16));
+        defer bk_buf.deinit();
+        var scores_ref = try device.allocPrivate(m_total * max_complete * @sizeOf(f32));
+        defer scores_ref.deinit();
+        var scores_tile = try device.allocPrivate(256 * max_complete * @sizeOf(f32));
+        defer scores_tile.deinit();
+        var sel_ref = try device.allocShared(m_total * max_sel * @sizeOf(u32));
+        defer sel_ref.deinit();
+        var nsel_ref = try device.allocShared(m_total * @sizeOf(u32));
+        defer nsel_ref.deinit();
+        var sel_tile = try device.allocShared(m_total * max_sel * @sizeOf(u32));
+        defer sel_tile.deinit();
+        var nsel_tile = try device.allocShared(m_total * @sizeOf(u32));
+        defer nsel_tile.deinit();
+
+        var rng = std.Random.DefaultPrng.init(0x2026_1214);
+        const rnd = rng.random();
+        const iq_s = try iq_buf.asSliceMut(f32);
+        for (iq_s) |*v| v.* = rnd.floatNorm(f32);
+        const bk_s = try bk_buf.asSliceMut(u16);
+        for (bk_s) |*v| v.* = @bitCast(@as(f16, @floatCast(rnd.floatNorm(f32))));
+
+        {
+            var cmd = try device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoderConcurrent();
+                errdefer enc.end();
+                try q4_k.encodeQsaScoreBlocksOnly(
+                    &enc,
+                    metal.BufferSlice.whole(&iq_buf),
+                    metal.BufferSlice.whole(&bk_buf),
+                    metal.BufferSlice.whole(&scores_ref),
+                    m_total,
+                    idx_nh,
+                    idx_hd,
+                    r,
+                    block_topk,
+                    pos_off,
+                    kv_len,
+                );
+                enc.memoryBarrier();
+                try q4_k.encodeQsaSelectTopkOnly(
+                    &enc,
+                    metal.BufferSlice.whole(&scores_ref),
+                    metal.BufferSlice.whole(&sel_ref),
+                    metal.BufferSlice.whole(&nsel_ref),
+                    m_total,
+                    idx_nh,
+                    idx_hd,
+                    r,
+                    block_topk,
+                    pos_off,
+                    kv_len,
+                );
+                enc.memoryBarrier();
+
+                const iq_row_bytes: u64 = idx_nh * idx_hd * @sizeOf(f32);
+                const sel_row_bytes: u64 = max_sel * @sizeOf(u32);
+                const splits = [_]usize{ 224, 35 };
+                var q_off: usize = 0;
+                for (splits) |q_len| {
+                    const q_off64: u64 = @intCast(q_off);
+                    try q4_k.encodeQsaScoreBlocksOnly(
+                        &enc,
+                        metal.BufferSlice.at(&iq_buf, q_off64 * iq_row_bytes),
+                        metal.BufferSlice.whole(&bk_buf),
+                        metal.BufferSlice.whole(&scores_tile),
+                        q_len,
+                        idx_nh,
+                        idx_hd,
+                        r,
+                        block_topk,
+                        pos_off + q_off,
+                        kv_len,
+                    );
+                    enc.memoryBarrier();
+                    try q4_k.encodeQsaSelectTopkOnly(
+                        &enc,
+                        metal.BufferSlice.whole(&scores_tile),
+                        metal.BufferSlice.at(&sel_tile, q_off64 * sel_row_bytes),
+                        metal.BufferSlice.at(&nsel_tile, q_off64 * @sizeOf(u32)),
+                        q_len,
+                        idx_nh,
+                        idx_hd,
+                        r,
+                        block_topk,
+                        pos_off + q_off,
+                        kv_len,
+                    );
+                    enc.memoryBarrier();
+                    q_off += q_len;
+                }
+                enc.end();
+            }
+            _ = try cmd.commitAndWait(null, "test_qsa_tile_0ulp");
+        }
+
+        const n_ref = try nsel_ref.asSliceConst(u32);
+        const n_til = try nsel_tile.asSliceConst(u32);
+        try testing.expectEqualSlices(u32, n_ref, n_til);
+        const s_ref = try sel_ref.asSliceConst(u32);
+        const s_til = try sel_tile.asSliceConst(u32);
+        for (0..m_total) |row| {
+            const cnt = n_ref[row];
+            try testing.expectEqualSlices(
+                u32,
+                s_ref[row * max_sel ..][0..cnt],
+                s_til[row * max_sel ..][0..cnt],
+            );
+        }
+
+        // 2. End-to-end session test: >256 prefill + partial-block checkpoint + verify rollback across block boundary
+        var cfg = try makeTinyQwen4Config(allocator);
+        defer cfg.deinit();
+        cfg.max_position_embeddings = 512;
+
+        var host_w = try qwen4.Qwen4HostWeights.initSynthetic(allocator, cfg, 0x2026_1215);
+        defer host_w.deinit();
+
+        const tmp_path = "zig-out/test-qwen4-fixab.rfrt";
+        try qwen4.rfrt_io.writeHostWeightsToRfrt(allocator, dir, io, tmp_path, &host_w);
+        defer dir.deleteFile(io, tmp_path) catch {};
+
+        var q38_k = try qwen38.Qwen38KernelLib.init(&device);
+        defer q38_k.deinit();
+        var metal_w = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
+        defer metal_w.deinit();
+
+        var cpu = try qwen4.Qwen4CpuSession.init(allocator, &host_w, 512);
+        defer cpu.deinit();
+        var gpu = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &metal_w, .{
+            .max_seq = 512,
+            .max_prefill_chunk = 512,
+            .max_verify_tokens = 8,
+            .kv_precision = .i8,
+        });
+        defer gpu.deinit();
+
+        // 261 tokens (pos % 4 == 1) -> tests 256-tile AND leaves 1-token tail
+        var prompt: [261]u32 = undefined;
+        for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 100);
+
+        const cpu_p = try cpu.prefill(&prompt);
+        const gpu_p = try gpu.prefill(&prompt);
+        try testing.expect(cosineSimilarity(cpu_p, gpu_p) >= 0.99);
+
+        // Save checkpoint at pos=261 (tail=1), advance past block boundary (261 -> 266), then restore to 261
+        try gpu.savePrefixCheckpoint(0);
+        for (0..5) |step| {
+            _ = try gpu.decodeStep(@intCast(10 + step));
+        }
+        try gpu.restorePrefixCheckpoint(0);
+
+        // Verify M=6 crossing block boundary (261..266), rollback to acc=2 (pos=263, tail=3), then cross block at 264!
+        try gpu.snapshotState();
+        const draft = [_]u32{ 21, 22, 23, 24, 25, 26 };
+        _ = try gpu.verifyDraftTokens(&draft);
+        try gpu.restoreStateTo(2);
+
+        _ = try cpu.decodeStep(21);
+        _ = try cpu.decodeStep(22);
+        const cpu_next3 = try cpu.decodeStep(23);
+        const gpu_next3 = try gpu.decodeStep(23);
+        try testing.expect(cosineSimilarity(cpu_next3, gpu_next3) >= 0.985);
+        const cpu_next4 = try cpu.decodeStep(24);
+        const gpu_next4 = try gpu.decodeStep(24);
+        try testing.expect(cosineSimilarity(cpu_next4, gpu_next4) >= 0.985);
+    }
+
+    try testing.expectEqual(live_before, device.accounting.live_buffer_count);
+}
