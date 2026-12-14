@@ -111,6 +111,7 @@ pub const ServeOpts = struct {
     max_context_explicit: bool = false,
     initial_kv_cap: ?usize = null,
     load_vision: bool = true,
+    vision_on_demand: bool = false,
     cpu_embed: bool = false,
     expert_slots: ?usize = null,
     prefill_chunk_tokens: usize = 512,
@@ -281,6 +282,7 @@ pub const GenerateQwen4Opts = struct {
     max_context: usize = 32768,
     initial_kv_cap: ?usize = null,
     load_vision: bool = true,
+    vision_on_demand: bool = false,
     cpu_embed: bool = false,
     expert_slots: ?usize = null,
     prefill_chunk: usize = serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK,
@@ -589,6 +591,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.initial_kv_cap = val;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
                 opts.load_vision = false;
+            } else if (std.mem.eql(u8, flag, "--vision-on-demand")) {
+                opts.vision_on_demand = true;
             } else if (std.mem.eql(u8, flag, "--cpu-embed")) {
                 opts.cpu_embed = true;
             } else if (std.mem.eql(u8, flag, "--expert-slots")) {
@@ -1127,6 +1131,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.initial_kv_cap = val;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
                 opts.load_vision = false;
+            } else if (std.mem.eql(u8, flag, "--vision-on-demand")) {
+                opts.vision_on_demand = true;
             } else if (std.mem.eql(u8, flag, "--cpu-embed")) {
                 opts.cpu_embed = true;
             } else if (std.mem.eql(u8, flag, "--expert-slots")) {
@@ -2996,6 +3002,7 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
         .max_context_tokens = effective_max_ctx,
         .initial_kv_cap = opts.initial_kv_cap,
         .load_vision = opts.load_vision,
+        .vision_on_demand = opts.vision_on_demand,
         .cpu_embed = opts.cpu_embed,
         .expert_slots = opts.expert_slots,
         .prefill_chunk = effective_prefill_chunk,

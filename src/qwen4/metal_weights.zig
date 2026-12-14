@@ -1339,6 +1339,61 @@ pub const Qwen4MetalWeights = struct {
             .expert_cache = expert_cache,
         };
     }
+
+    /// Loads ONLY the 27-layer Vision tower (`~1 GiB`) from a `qwen4-moe` `.rfrt` file on demand.
+    /// Caller owns the returned weights and should `deinit()` immediately after encoding images.
+    pub fn loadVisionFromRfrt(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        dir: Io.Dir,
+        io: Io,
+        rfrt_path: []const u8,
+    ) !?qwen38.vision.Qwen38VisionMetalWeights {
+        var rfrt = try Q4RfrtFile.open(allocator, dir, io, rfrt_path);
+        defer rfrt.deinit();
+
+        const cfg = &rfrt.header.config;
+        if (!cfg.has_vision or rfrt.find("vision.patch_embed.w") == null) return null;
+
+        var vw = try qwen38.vision.Qwen38VisionMetalWeights.allocEmptyShared(allocator, device, cfg.vision_config, .f16);
+        errdefer vw.deinit();
+        const vbytes = try vw.buf.?.asBytesMut();
+
+        const fd = rfrt.file.handle;
+        const readInto = struct {
+            fn call(rf: *const Q4RfrtFile, f: std.posix.fd_t, name: []const u8, expected: rfrt_io.Q4DType, base: []u8, off: usize) !void {
+                const e = try rf.require(name);
+                if (e.dtype != expected) return error.TensorDTypeMismatch;
+                try preadAll(f, e.data_offset, base[off..][0..@intCast(e.byte_len)]);
+            }
+        }.call;
+
+        try readInto(&rfrt, fd, "vision.patch_embed.w", .f16, vbytes, vw.patch_embed_weight_off);
+        try readInto(&rfrt, fd, "vision.patch_embed.b", .f32, vbytes, vw.patch_embed_bias_off);
+        try readInto(&rfrt, fd, "vision.pos_embed", .f32, vbytes, vw.pos_embed_off);
+        var vb: [128]u8 = undefined;
+        for (vw.block_offsets, 0..) |off, bi| {
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.n1.w", .{bi}) catch unreachable, .f32, vbytes, off.norm1_weight);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.n1.b", .{bi}) catch unreachable, .f32, vbytes, off.norm1_bias);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.qkv.w", .{bi}) catch unreachable, .f16, vbytes, off.qkv_weight);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.qkv.b", .{bi}) catch unreachable, .f32, vbytes, off.qkv_bias);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.proj.w", .{bi}) catch unreachable, .f16, vbytes, off.proj_weight);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.proj.b", .{bi}) catch unreachable, .f32, vbytes, off.proj_bias);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.n2.w", .{bi}) catch unreachable, .f32, vbytes, off.norm2_weight);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.n2.b", .{bi}) catch unreachable, .f32, vbytes, off.norm2_bias);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.fc1.w", .{bi}) catch unreachable, .f16, vbytes, off.fc1_weight);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.fc1.b", .{bi}) catch unreachable, .f32, vbytes, off.fc1_bias);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.fc2.w", .{bi}) catch unreachable, .f16, vbytes, off.fc2_weight);
+            try readInto(&rfrt, fd, std.fmt.bufPrint(&vb, "vision.B{d}.fc2.b", .{bi}) catch unreachable, .f32, vbytes, off.fc2_bias);
+        }
+        try readInto(&rfrt, fd, "vision.merger.norm.w", .f32, vbytes, vw.merger_norm_weight_off);
+        try readInto(&rfrt, fd, "vision.merger.norm.b", .f32, vbytes, vw.merger_norm_bias_off);
+        try readInto(&rfrt, fd, "vision.merger.fc1.w", .f16, vbytes, vw.merger_fc1_weight_off);
+        try readInto(&rfrt, fd, "vision.merger.fc1.b", .f32, vbytes, vw.merger_fc1_bias_off);
+        try readInto(&rfrt, fd, "vision.merger.fc2.w", .f16, vbytes, vw.merger_fc2_weight_off);
+        try readInto(&rfrt, fd, "vision.merger.fc2.b", .f32, vbytes, vw.merger_fc2_bias_off);
+        return vw;
+    }
 };
 
 fn preadAll(fd: std.posix.fd_t, offset: u64, dst: []u8) !void {

@@ -536,6 +536,7 @@ pub const Qwen4ServeConfig = struct {
     dflash2_dir: ?[]const u8 = null,
     use_wy64_prefill: bool = true,
     load_vision: bool = true,
+    vision_on_demand: bool = false,
     cpu_embed: bool = false,
     expert_slots: ?usize = null,
     initial_kv_cap: ?usize = null,
@@ -875,6 +876,8 @@ const PrefixSlot = struct {
 pub const Qwen4ServeEngine = struct {
     allocator: std.mem.Allocator,
     device: *Device,
+    io: Io,
+    rfrt_path_owned: ?[]u8 = null,
     config: Qwen4ServeConfig,
 
     qwen4_kernels: qwen4.Qwen4KernelLib,
@@ -938,9 +941,15 @@ pub const Qwen4ServeEngine = struct {
             dir,
             io,
             rfrt_path,
-            .{ .load_vision = cfg.load_vision, .cpu_embed = cfg.cpu_embed, .expert_slots = cfg.expert_slots },
+            .{ .load_vision = cfg.load_vision and !cfg.vision_on_demand, .cpu_embed = cfg.cpu_embed, .expert_slots = cfg.expert_slots },
         );
         errdefer weights.deinit();
+
+        const rfrt_path_owned: ?[]u8 = if (cfg.vision_on_demand and weights.config.has_vision)
+            try allocator.dupe(u8, rfrt_path)
+        else
+            null;
+        errdefer if (rfrt_path_owned) |p| allocator.free(p);
 
         const has_mtp_weights: bool = if (@hasField(qwen4.Qwen4Config, "has_mtp"))
             weights.config.has_mtp
@@ -962,10 +971,11 @@ pub const Qwen4ServeEngine = struct {
         var dflash2_weights: ?qwen38.dflash2.DFlash2MetalWeights = null;
         errdefer if (dflash2_weights) |*dw| dw.deinit();
 
-        if (weights.vision != null or want_dflash2) {
+        const want_vision_kernels = weights.vision != null or (cfg.vision_on_demand and weights.config.has_vision);
+        if (want_vision_kernels or want_dflash2) {
             photon_kernels = try metal.PhotonKernelLib.init(device);
         }
-        if (weights.vision != null) {
+        if (want_vision_kernels) {
             vision_kernels = try qwen38.Qwen38VisionKernelLib.init(device);
         }
         if (want_dflash2) {
@@ -1016,6 +1026,8 @@ pub const Qwen4ServeEngine = struct {
         self.* = .{
             .allocator = allocator,
             .device = device,
+            .io = io,
+            .rfrt_path_owned = rfrt_path_owned,
             .config = cfg,
             .qwen4_kernels = q4_kernels,
             .qwen38_kernels = q38_kernels,
@@ -1141,6 +1153,7 @@ pub const Qwen4ServeEngine = struct {
         if (self.dflash2_weights) |*dw| dw.deinit();
         if (self.dflash2_kernels) |*dk| dk.deinit();
         self.weights.deinit();
+        if (self.rfrt_path_owned) |p| self.allocator.free(p);
         if (self.vision_kernels) |*vk| vk.deinit();
         if (self.int8_kernels) |*ik| ik.deinit();
         if (self.photon_kernels) |*pk| pk.deinit();
@@ -1181,11 +1194,13 @@ pub const Qwen4ServeEngine = struct {
     }
 
     pub fn hasVision(self: *const Qwen4ServeEngine) bool {
-        return self.weights.vision != null and self.photon_kernels != null and self.vision_kernels != null;
+        return (self.weights.vision != null or (self.config.vision_on_demand and self.weights.config.has_vision)) and
+            self.photon_kernels != null and self.vision_kernels != null;
     }
 
     pub fn visionConfig(self: *const Qwen4ServeEngine) ?qwen38.VisionMetadata {
         if (self.weights.vision) |*vw| return vw.config;
+        if (self.config.vision_on_demand and self.weights.config.has_vision) return self.weights.config.vision_config;
         return null;
     }
 
@@ -1194,8 +1209,7 @@ pub const Qwen4ServeEngine = struct {
     }
 
     pub fn smartResizeOptions(self: *const Qwen4ServeEngine) qwen38.SmartResizeOptions {
-        if (self.weights.vision) |*vw| {
-            const vm = vw.config;
+        if (self.visionConfig()) |vm| {
             if (vm.num_position_embeddings > 0 and vm.num_position_embeddings < 256) {
                 const factor = vm.spatialFactor();
                 const grid_side = std.math.sqrt(vm.num_position_embeddings);
@@ -1648,6 +1662,20 @@ pub const Qwen4ServeEngine = struct {
 
         if (has_images) {
             if (!self.hasVision()) return error.InvalidConfig;
+            var temp_vis: ?qwen38.vision.Qwen38VisionMetalWeights = null;
+            defer if (temp_vis) |*tv| tv.deinit();
+            const vis_weights: *const qwen38.vision.Qwen38VisionMetalWeights = if (self.weights.vision) |*vw|
+                vw
+            else blk: {
+                temp_vis = try qwen4.Qwen4MetalWeights.loadVisionFromRfrt(
+                    self.allocator,
+                    self.device,
+                    Io.Dir.cwd(),
+                    self.io,
+                    self.rfrt_path_owned orelse return error.InvalidConfig,
+                );
+                if (temp_vis) |*tv| break :blk tv else return error.InvalidConfig;
+            };
             try encoded_imgs.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
             try img_spans.ensureTotalCapacity(self.allocator, req.preprocessed_images.len);
             for (req.preprocessed_images) |*pre| {
@@ -1664,7 +1692,7 @@ pub const Qwen4ServeEngine = struct {
                     self.device,
                     &self.photon_kernels.?,
                     &self.vision_kernels.?,
-                    &self.weights.vision.?,
+                    vis_weights,
                     pre,
                 );
                 errdefer enc.deinit();
