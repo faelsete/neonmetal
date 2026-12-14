@@ -677,6 +677,7 @@ pub const Qwen4MetalSession = struct {
     mtp_pos: usize = 0,
     mtp_enabled: bool = false,
     kv_cap: usize = 0,
+    initial_kv_cap: usize = 0,
     idx_scores_max_blocks: usize = 0,
     mrope_pos_offset: i64 = 0,
     ple_prev: [config_mod.MAX_NGRAM_SIZE]u32 = @splat(0),
@@ -1144,6 +1145,7 @@ pub const Qwen4MetalSession = struct {
             .scfg = scfg,
             .mtp_enabled = (weights.mtp != null),
             .kv_cap = init_kv_cap,
+            .initial_kv_cap = init_kv_cap,
             .idx_scores_max_blocks = max_blocks,
             .layer_states = layer_states,
             .ple_conv_state = ple_conv_state,
@@ -1559,6 +1561,66 @@ pub const Qwen4MetalSession = struct {
             @memset(try arr[0].asBytesMut(), 0);
             @memset(try arr[1].asBytesMut(), 0);
         }
+        if (self.kv_cap > self.initial_kv_cap *| 4) {
+            try self.shrinkQsaToInitialCapacity();
+        }
+    }
+
+    fn shrinkQsaToInitialCapacity(self: *Qwen4MetalSession) MetalError!void {
+        const target = self.initial_kv_cap;
+        if (target == 0 or self.kv_cap <= target) return;
+
+        const cfg = &self.weights.config;
+        const num_qsa = cfg.numFullAttnLayers();
+        const new_qsa = self.allocator.alloc(QsaLayerState, num_qsa) catch return MetalError.BufferAllocationFailed;
+        defer self.allocator.free(new_qsa);
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |i| new_qsa[i].deinit();
+        }
+        for (0..num_qsa) |i| {
+            new_qsa[i] = try QsaLayerState.init(self.device, cfg, target, self.scfg.kv_precision);
+            built += 1;
+        }
+
+        var new_mtp_qsa: ?QsaLayerState = null;
+        errdefer if (new_mtp_qsa) |*q| q.deinit();
+        if (self.mtp_qsa_state != null) {
+            new_mtp_qsa = try QsaLayerState.init(self.device, cfg, target, self.scfg.kv_precision);
+        }
+
+        var needed_blocks_cap = target;
+        for (self.batch_slots) |bs_opt| {
+            if (bs_opt) |bs| needed_blocks_cap = @max(needed_blocks_cap, bs.kv_cap);
+        }
+        const target_blocks = @max(@as(usize, 1), (needed_blocks_cap + cfg.indexer_compress_ratio - 1) / cfg.indexer_compress_ratio);
+        var new_scores: ?Buffer = null;
+        errdefer if (new_scores) |*b| b.deinit();
+        if (target_blocks < self.idx_scores_max_blocks) {
+            new_scores = try self.device.allocPrivate(self.max_batch * target_blocks * @sizeOf(f32));
+        }
+
+        var qi: usize = 0;
+        for (self.layer_states) |*st| {
+            if (st.* == .full_attention) {
+                st.full_attention.deinit();
+                st.full_attention = new_qsa[qi];
+                qi += 1;
+            }
+        }
+        if (new_mtp_qsa) |nm| {
+            self.mtp_qsa_state.?.deinit();
+            self.mtp_qsa_state = nm;
+        }
+        if (new_scores) |ns| {
+            self.idx_scores_buf.deinit();
+            self.idx_scores_buf = ns;
+            self.idx_scores_max_blocks = target_blocks;
+        }
+        for (&self.prefix_ckpts) |*ck_opt| {
+            if (ck_opt.*) |*ck| ck.valid = false;
+        }
+        self.kv_cap = target;
     }
 
     /// Configures Qwen4 hidden-state tapping for DFlash-2 (e.g. `[19, 23, 27, 31, 35]`).
@@ -1893,6 +1955,10 @@ pub const Qwen4MetalSession = struct {
         if (slot_idx >= MAX_BATCH_SLOTS) return;
         if (self.batch_slots[slot_idx]) |*slot| {
             slot.active = false;
+            if (slot_idx != 0 or slot.kv_cap > BATCH_INITIAL_QSA_KV_CAP) {
+                slot.deinit(self.allocator);
+                self.batch_slots[slot_idx] = null;
+            }
         }
     }
 

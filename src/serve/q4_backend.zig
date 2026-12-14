@@ -1427,6 +1427,9 @@ pub const Qwen4ServeEngine = struct {
         return match_len < q38p_backend.GUEST_MAX_SHARED_PREFIX and match_len * 4 < main_len;
     }
 
+    /// Keeps the lazy GuestScope session strictly bounded to `GUEST_SESSION_MAX_SEQ` (4K tokens)
+    /// so its KV footprint never grows like the main session; retaining this compact 4K cache
+    /// avoids re-allocating ~100 Metal buffers and kernel libs on frequent short background calls.
     fn ensureGuestSession(self: *Qwen4ServeEngine) !*qwen4.Qwen4MetalSession {
         if (self.guest_session == null) {
             const guest_max_seq: usize = @max(

@@ -3676,6 +3676,9 @@ pub const RefractServer = struct {
                 break;
             }
 
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
+
             // Prune cancelled jobs at the front
             while (pending.items.len > 0 and pending.items[0].cancel_requested.load(.acquire)) {
                 const cj = pending.orderedRemove(0);
@@ -3772,6 +3775,9 @@ pub const RefractServer = struct {
         }
 
         while (true) {
+            const step_pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(step_pool);
+
             const is_stopping = self.drainInboxToPending(&inbox_local, pending);
             if (is_stopping) {
                 var active_ctxs: [q4_backend.MAX_BATCH_SLOTS]*anyopaque = undefined;
@@ -3943,6 +3949,9 @@ pub const RefractServer = struct {
                 self.updateHealthEngine(0, 0, total_served, engine);
                 break;
             }
+
+            const pool = metal.c_abi.refract_metal_autorelease_pool_push();
+            defer metal.c_abi.refract_metal_autorelease_pool_pop(pool);
 
             if (pending.items.len == 0) continue;
 

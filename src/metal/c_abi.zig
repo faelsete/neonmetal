@@ -250,3 +250,6 @@ pub extern "c" fn refract_metal_cmd_commit_and_wait(
     err_buf: ?[*]u8,
     err_buf_len: usize,
 ) bool;
+
+pub extern "c" fn refract_metal_autorelease_pool_push() ?*anyopaque;
+pub extern "c" fn refract_metal_autorelease_pool_pop(pool: ?*anyopaque) void;

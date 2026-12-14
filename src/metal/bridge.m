@@ -230,20 +230,22 @@ static void dev_box_reap_completed_locked(RefractDeviceBox *dev_box) {
 }
 
 static bool slot_alloc_const_buffer(RefractMTL4Slot *slot, size_t cap) {
-    RefractDeviceBox *dev_box = slot->queue_box->dev_box;
-    MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-    id<MTLBuffer> buf = [dev_box->dev newBufferWithLength:(NSUInteger)cap options:opts];
-    if (buf == nil) {
-        return false;
+    @autoreleasepool {
+        RefractDeviceBox *dev_box = slot->queue_box->dev_box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        id<MTLBuffer> buf = [dev_box->dev newBufferWithLength:(NSUInteger)cap options:opts];
+        if (buf == nil) {
+            return false;
+        }
+        dev_box_add_residency(dev_box, buf);
+        slot->const_buf_ref = (void *)CFBridgingRetain(buf);
+        slot->const_buf = buf;
+        slot->const_cpu_ptr = (uint8_t *)[buf contents];
+        slot->const_gpu_addr = [buf gpuAddress];
+        slot->const_cap = cap;
+        slot->const_offset = 0;
+        return true;
     }
-    dev_box_add_residency(dev_box, buf);
-    slot->const_buf_ref = (void *)CFBridgingRetain(buf);
-    slot->const_buf = buf;
-    slot->const_cpu_ptr = (uint8_t *)[buf contents];
-    slot->const_gpu_addr = [buf gpuAddress];
-    slot->const_cap = cap;
-    slot->const_offset = 0;
-    return true;
 }
 
 static void slot_free_overflows(RefractMTL4Slot *slot) {
@@ -611,15 +613,17 @@ uint64_t refract_metal_device_current_allocated_size(RefractMetalDevice device) 
     if (device == NULL) {
         return 0;
     }
-    RefractDeviceBox *box = (RefractDeviceBox *)device;
-    os_unfair_lock_lock(&box->lock);
-    dev_box_reap_completed_locked(box);
-    if (box->active_cmd_count == 0) {
-        dev_box_drain_deferred_locked(box);
-        dev_box_flush_residency_locked(box);
+    @autoreleasepool {
+        RefractDeviceBox *box = (RefractDeviceBox *)device;
+        os_unfair_lock_lock(&box->lock);
+        dev_box_reap_completed_locked(box);
+        if (box->active_cmd_count == 0) {
+            dev_box_drain_deferred_locked(box);
+            dev_box_flush_residency_locked(box);
+        }
+        os_unfair_lock_unlock(&box->lock);
+        return (uint64_t)[box->dev currentAllocatedSize];
     }
-    os_unfair_lock_unlock(&box->lock);
-    return (uint64_t)[box->dev currentAllocatedSize];
 }
 
 RefractMetalQueue refract_metal_queue_create(RefractMetalDevice device) {
@@ -779,44 +783,44 @@ void refract_metal_buffer_release(RefractMetalBuffer buffer) {
 }
 
 void refract_metal_buffer_release_on_device(RefractMetalDevice device, RefractMetalBuffer buffer) {
-    if (buffer == NULL) {
-        return;
-    }
-    if (device == NULL) {
-        refract_metal_buffer_release(buffer);
-        return;
-    }
-    RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
-    os_unfair_lock_lock(&dev_box->lock);
-    if (dev_box->active_cmd_count > 0) {
-        dev_box_reap_completed_locked(dev_box);
-    }
-    if (dev_box->active_cmd_count > 0) {
-        if (dev_box->deferred_count == dev_box->deferred_cap) {
-            size_t new_cap = dev_box->deferred_cap == 0 ? 16 : dev_box->deferred_cap * 2;
-            void **grown = (void **)realloc(dev_box->deferred_bufs, new_cap * sizeof(void *));
-            if (grown != NULL) {
-                dev_box->deferred_bufs = grown;
-                dev_box->deferred_cap = new_cap;
-            }
-        }
-        if (dev_box->deferred_count < dev_box->deferred_cap) {
-            dev_box->deferred_bufs[dev_box->deferred_count++] = buffer;
-            os_unfair_lock_unlock(&dev_box->lock);
+    @autoreleasepool {
+        if (buffer == NULL) {
             return;
         }
-    }
-    id<MTLBuffer> b = (__bridge id<MTLBuffer>)buffer;
-    NSUInteger alloc_sz = [b allocatedSize];
-    [dev_box->rset removeAllocation:b];
-    dev_box->residency_dirty = true;
-    dev_box->pending_removes++;
-    if (dev_box->pending_removes >= 64 || alloc_sz >= (1ULL << 20)) {
-        dev_box_flush_residency_locked(dev_box);
-    }
-    os_unfair_lock_unlock(&dev_box->lock);
+        if (device == NULL) {
+            refract_metal_buffer_release(buffer);
+            return;
+        }
+        RefractDeviceBox *dev_box = (RefractDeviceBox *)device;
+        os_unfair_lock_lock(&dev_box->lock);
+        if (dev_box->active_cmd_count > 0) {
+            dev_box_reap_completed_locked(dev_box);
+        }
+        if (dev_box->active_cmd_count > 0) {
+            if (dev_box->deferred_count == dev_box->deferred_cap) {
+                size_t new_cap = dev_box->deferred_cap == 0 ? 16 : dev_box->deferred_cap * 2;
+                void **grown = (void **)realloc(dev_box->deferred_bufs, new_cap * sizeof(void *));
+                if (grown != NULL) {
+                    dev_box->deferred_bufs = grown;
+                    dev_box->deferred_cap = new_cap;
+                }
+            }
+            if (dev_box->deferred_count < dev_box->deferred_cap) {
+                dev_box->deferred_bufs[dev_box->deferred_count++] = buffer;
+                os_unfair_lock_unlock(&dev_box->lock);
+                return;
+            }
+        }
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)buffer;
+        NSUInteger alloc_sz = [b allocatedSize];
+        [dev_box->rset removeAllocation:b];
+        dev_box->residency_dirty = true;
+        dev_box->pending_removes++;
+        if (dev_box->pending_removes >= 64 || alloc_sz >= (1ULL << 20)) {
+            dev_box_flush_residency_locked(dev_box);
+        }
+        os_unfair_lock_unlock(&dev_box->lock);
 
-    @autoreleasepool {
         id<MTLBuffer> buf = (id<MTLBuffer>)CFBridgingRelease(buffer);
         (void)buf;
     }
@@ -983,104 +987,108 @@ RefractMetalCommandBuffer refract_metal_cmd_create(RefractMetalQueue queue) {
     if (queue == NULL) {
         return NULL;
     }
-    RefractQueueBox *qbox = (RefractQueueBox *)queue;
-    RefractDeviceBox *dev_box = qbox->dev_box;
+    @autoreleasepool {
+        RefractQueueBox *qbox = (RefractQueueBox *)queue;
+        RefractDeviceBox *dev_box = qbox->dev_box;
 
-    os_unfair_lock_lock(&qbox->lock);
-    uint64_t completed_val = qbox->signaled_value_fn(qbox->event, @selector(signaledValue));
-    uint32_t retired = 0;
-    RefractMTL4Slot *chosen = NULL;
-    bool was_committed = false;
-    bool was_feedback = false;
-    for (size_t i = 0; i < qbox->slot_count; i++) {
-        RefractMTL4Slot *s = qbox->slots[i];
-        if (s->committed && !s->has_feedback && completed_val >= s->signal_value) {
-            if (atomic_exchange_explicit(&s->active_counted, false, memory_order_acq_rel)) {
-                retired++;
-            }
-        }
-        if (chosen == NULL && !s->in_use_by_caller) {
-            bool ready = !s->committed ||
-                (s->has_feedback
-                    ? (atomic_load_explicit(&s->feedback_done, memory_order_acquire) &&
-                       completed_val >= s->signal_value)
-                    : (completed_val >= s->signal_value));
-            if (ready) {
-                chosen = s;
-                was_committed = s->committed;
-                was_feedback = s->has_feedback;
-                chosen->in_use_by_caller = true;
-                chosen->committed = false;
-                chosen->has_feedback = false;
-                chosen->signal_value = 0;
-            }
-        }
-    }
-    os_unfair_lock_unlock(&qbox->lock);
-
-    if (retired > 0) {
-        dev_box_decrement_active_cmd_n(dev_box, retired);
-    }
-
-    if (chosen != NULL) {
-        slot_reset_for_reuse(chosen, was_committed, was_feedback);
-    } else {
-        chosen = slot_create(qbox);
-        if (chosen == NULL) {
-            return NULL;
-        }
-        chosen->in_use_by_caller = true;
         os_unfair_lock_lock(&qbox->lock);
-        if (qbox->slot_count == qbox->slot_cap) {
-            size_t new_cap = qbox->slot_cap == 0 ? 4 : qbox->slot_cap * 2;
-            RefractMTL4Slot **grown =
-                (RefractMTL4Slot **)realloc(qbox->slots, new_cap * sizeof(RefractMTL4Slot *));
-            if (grown == NULL) {
-                os_unfair_lock_unlock(&qbox->lock);
-                slot_destroy(chosen);
+        uint64_t completed_val = qbox->signaled_value_fn(qbox->event, @selector(signaledValue));
+        uint32_t retired = 0;
+        RefractMTL4Slot *chosen = NULL;
+        bool was_committed = false;
+        bool was_feedback = false;
+        for (size_t i = 0; i < qbox->slot_count; i++) {
+            RefractMTL4Slot *s = qbox->slots[i];
+            if (s->committed && !s->has_feedback && completed_val >= s->signal_value) {
+                if (atomic_exchange_explicit(&s->active_counted, false, memory_order_acq_rel)) {
+                    retired++;
+                }
+            }
+            if (chosen == NULL && !s->in_use_by_caller) {
+                bool ready = !s->committed ||
+                    (s->has_feedback
+                        ? (atomic_load_explicit(&s->feedback_done, memory_order_acquire) &&
+                           completed_val >= s->signal_value)
+                        : (completed_val >= s->signal_value));
+                if (ready) {
+                    chosen = s;
+                    was_committed = s->committed;
+                    was_feedback = s->has_feedback;
+                    chosen->in_use_by_caller = true;
+                    chosen->committed = false;
+                    chosen->has_feedback = false;
+                    chosen->signal_value = 0;
+                }
+            }
+        }
+        os_unfair_lock_unlock(&qbox->lock);
+
+        if (retired > 0) {
+            dev_box_decrement_active_cmd_n(dev_box, retired);
+        }
+
+        if (chosen != NULL) {
+            slot_reset_for_reuse(chosen, was_committed, was_feedback);
+        } else {
+            chosen = slot_create(qbox);
+            if (chosen == NULL) {
                 return NULL;
             }
-            qbox->slots = grown;
-            qbox->slot_cap = new_cap;
+            chosen->in_use_by_caller = true;
+            os_unfair_lock_lock(&qbox->lock);
+            if (qbox->slot_count == qbox->slot_cap) {
+                size_t new_cap = qbox->slot_cap == 0 ? 4 : qbox->slot_cap * 2;
+                RefractMTL4Slot **grown =
+                    (RefractMTL4Slot **)realloc(qbox->slots, new_cap * sizeof(RefractMTL4Slot *));
+                if (grown == NULL) {
+                    os_unfair_lock_unlock(&qbox->lock);
+                    slot_destroy(chosen);
+                    return NULL;
+                }
+                qbox->slots = grown;
+                qbox->slot_cap = new_cap;
+            }
+            qbox->slots[qbox->slot_count++] = chosen;
+            os_unfair_lock_unlock(&qbox->lock);
         }
-        qbox->slots[qbox->slot_count++] = chosen;
-        os_unfair_lock_unlock(&qbox->lock);
+
+        atomic_store_explicit(&chosen->active_counted, true, memory_order_release);
+        os_unfair_lock_lock(&dev_box->lock);
+        dev_box->active_cmd_count++;
+        os_unfair_lock_unlock(&dev_box->lock);
+
+        [chosen->cb beginCommandBufferWithAllocator:chosen->allocator];
+        chosen->begun = true;
+        chosen->ended = false;
+        return (RefractMetalCommandBuffer)chosen;
     }
-
-    atomic_store_explicit(&chosen->active_counted, true, memory_order_release);
-    os_unfair_lock_lock(&dev_box->lock);
-    dev_box->active_cmd_count++;
-    os_unfair_lock_unlock(&dev_box->lock);
-
-    [chosen->cb beginCommandBufferWithAllocator:chosen->allocator];
-    chosen->begun = true;
-    chosen->ended = false;
-    return (RefractMetalCommandBuffer)chosen;
 }
 
 void refract_metal_cmd_release(RefractMetalCommandBuffer cmd) {
     if (cmd == NULL) {
         return;
     }
-    RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
-    RefractQueueBox *qbox = slot->queue_box;
-    RefractDeviceBox *dev_box = qbox->dev_box;
+    @autoreleasepool {
+        RefractMTL4Slot *slot = (RefractMTL4Slot *)cmd;
+        RefractQueueBox *qbox = slot->queue_box;
+        RefractDeviceBox *dev_box = qbox->dev_box;
 
-    bool decrement_here = false;
-    if (slot->begun && !slot->ended) {
-        [slot->cb endCommandBuffer];
-        slot->ended = true;
-    }
-    if (!slot->committed) {
-        decrement_here = atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel);
-    }
+        bool decrement_here = false;
+        if (slot->begun && !slot->ended) {
+            [slot->cb endCommandBuffer];
+            slot->ended = true;
+        }
+        if (!slot->committed) {
+            decrement_here = atomic_exchange_explicit(&slot->active_counted, false, memory_order_acq_rel);
+        }
 
-    os_unfair_lock_lock(&qbox->lock);
-    slot->in_use_by_caller = false;
-    os_unfair_lock_unlock(&qbox->lock);
+        os_unfair_lock_lock(&qbox->lock);
+        slot->in_use_by_caller = false;
+        os_unfair_lock_unlock(&qbox->lock);
 
-    if (decrement_here) {
-        dev_box_decrement_active_cmd_n(dev_box, 1);
+        if (decrement_here) {
+            dev_box_decrement_active_cmd_n(dev_box, 1);
+        }
     }
 }
 
@@ -1541,20 +1549,20 @@ bool refract_metal_cmd_encode_blit_copy(
 }
 
 static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
-    RefractQueueBox *qbox = slot->queue_box;
-    RefractDeviceBox *dev_box = qbox->dev_box;
+    @autoreleasepool {
+        RefractQueueBox *qbox = slot->queue_box;
+        RefractDeviceBox *dev_box = qbox->dev_box;
 
-    if (slot->begun && !slot->ended) {
-        [slot->cb endCommandBuffer];
-        slot->ended = true;
-    }
+        if (slot->begun && !slot->ended) {
+            [slot->cb endCommandBuffer];
+            slot->ended = true;
+        }
 
-    os_unfair_lock_lock(&dev_box->lock);
-    dev_box_flush_residency_locked(dev_box);
-    os_unfair_lock_unlock(&dev_box->lock);
+        os_unfair_lock_lock(&dev_box->lock);
+        dev_box_flush_residency_locked(dev_box);
+        os_unfair_lock_unlock(&dev_box->lock);
 
-    if (!want_timing) {
-        @autoreleasepool {
+        if (!want_timing) {
             os_unfair_lock_lock(&qbox->lock);
             uint64_t sig_val = ++qbox->next_event_val;
             slot->signal_value = sig_val;
@@ -1568,11 +1576,9 @@ static bool slot_commit_internal(RefractMTL4Slot *slot, bool want_timing) {
             [qbox->q4 signalEvent:qbox->event value:sig_val];
             slot->committed = true;
             os_unfair_lock_unlock(&qbox->lock);
+            return true;
         }
-        return true;
-    }
 
-    @autoreleasepool {
         os_unfair_lock_lock(&qbox->lock);
         uint64_t sig_val = ++qbox->next_event_val;
         slot->signal_value = sig_val;
@@ -1684,4 +1690,17 @@ bool refract_metal_cmd_commit_and_wait(
         return false;
     }
     return refract_metal_cmd_wait(cmd, out_timing, err_buf, err_buf_len);
+}
+
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+
+void *refract_metal_autorelease_pool_push(void) {
+    return objc_autoreleasePoolPush();
+}
+
+void refract_metal_autorelease_pool_pop(void *pool) {
+    if (pool != NULL) {
+        objc_autoreleasePoolPop(pool);
+    }
 }

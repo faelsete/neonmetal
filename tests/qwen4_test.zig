@@ -707,9 +707,9 @@ test "QWEN4-6: 1M context & 128K output limits + dynamic QSA KV/indexer growth p
         var mw = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, &device, dir, io, tmp_path);
         defer mw.deinit();
 
-        // Session A starts tiny (`initial_kv_cap = 32`) and grows 32 -> 64 -> 128 dynamically.
+        // Session A starts tiny (`initial_kv_cap = 32`) and grows 32 -> 64 -> 128 -> 256 dynamically.
         var grow_sess = try qwen4.Qwen4MetalSession.init(allocator, &device, &q4_k, &q38_k, &mw, .{
-            .max_seq = 128,
+            .max_seq = 256,
             .initial_kv_cap = 32,
             .max_prefill_chunk = 16,
             .max_verify_tokens = 4,
@@ -769,6 +769,17 @@ test "QWEN4-6: 1M context & 128K output limits + dynamic QSA KV/indexer growth p
         const rb = try ref_sess.decodeStep(55);
         try testing.expect(cosineSimilarity(gb, rb) >= 0.999999);
         try testing.expectEqual(argmaxF32(rb), argmaxF32(gb));
+
+        // Grow beyond 4 * initial_kv_cap (256 > 32 * 4), then reset() -> must shrink back to 32 and remain bit-exact!
+        try grow_sess.ensureQsaCapacity(160);
+        try testing.expectEqual(@as(usize, 256), grow_sess.kv_cap);
+        try grow_sess.reset();
+        try testing.expectEqual(@as(usize, 32), grow_sess.kv_cap);
+        try ref_sess.reset();
+        const gs_post = try grow_sess.prefill(&p0);
+        const rs_post = try ref_sess.prefill(&p0);
+        try testing.expect(cosineSimilarity(gs_post, rs_post) >= 0.999999);
+        try testing.expectEqual(argmaxF32(rs_post), argmaxF32(gs_post));
     }
     try testing.expectEqual(live_before, device.accounting.live_buffer_count);
 }
@@ -4375,6 +4386,8 @@ test "QWEN4-18: True continuous batched MoE decode (B=2,4,8 heterogeneous dense+
                     }
                 }
                 for (0..4) |bi| batch_sess.releaseBatchSlot(bi);
+                try testing.expect(batch_sess.batch_slots[0] != null);
+                for (1..4) |bi| try testing.expect(batch_sess.batch_slots[bi] == null);
             }
         }
     }

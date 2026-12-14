@@ -270,6 +270,9 @@ bool refract_metal_cmd_commit_and_wait(
     size_t err_buf_len
 );
 
+void *refract_metal_autorelease_pool_push(void);
+void refract_metal_autorelease_pool_pop(void *pool);
+
 #ifdef __cplusplus
 }
 #endif
