@@ -94,6 +94,18 @@ Measured on **Apple MacBook Pro M5 (24 GB Unified Memory)** running **Qwen4-35B-
 | **M5 Ultra** *(Mac Studio)* | Estimated | 64–512 GB · ~1.2 TB/s | 100% RAM-resident (`--expert-slots 256`, zero SSD misses) | `~180–280+ tok/s` |
 | **M1 / M2 / M3 / M4** | **Not supported** | Metal 3 | Metal 4 NAX path unavailable — use `llama.cpp` or `oMLX` | N/A |
 
+### Tuning `--expert-slots` (VRAM vs Multitasking)
+
+Each expert slot costs **`~54.7 MiB`** of wired VRAM across all layers, letting you trade hit rate for free unified memory:
+
+| `--expert-slots` | Wired VRAM | Profile |
+|---:|---:|---|
+| `152` | `12.6 GiB` | Max speed *(default)* |
+| `128` | `11.3 GiB` | Balanced |
+| `112` | `10.4 GiB` | Comfortable multitasking with browser/IDE |
+| `96` | `9.6 GiB` | Heavy multitasking |
+| `64` | `7.9 GiB` | 16 GB Mac mode |
+
 ---
 
 ## What Changed vs Upstream (CerebralCoding/refract) — Bottlenecks & Engineering Solutions
