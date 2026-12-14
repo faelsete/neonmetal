@@ -109,6 +109,8 @@ pub const ServeOpts = struct {
     max_concurrency: usize = 8,
     max_context_tokens: usize = 4096,
     max_context_explicit: bool = false,
+    initial_kv_cap: ?usize = null,
+    load_vision: bool = true,
     prefill_chunk_tokens: usize = 512,
     prefill_chunk_explicit: bool = false,
     prefix_cache_entries: usize = 16,
@@ -576,6 +578,13 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 if (val == 0) return error.InvalidArgument;
                 opts.max_context_tokens = val;
                 opts.max_context_explicit = true;
+            } else if (std.mem.eql(u8, flag, "--kv-cap")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.initial_kv_cap = val;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.load_vision = false;
             } else if (std.mem.eql(u8, flag, "--prefill-chunk")) {
                 const raw = try nextValue(args, &i);
                 opts.prefill_chunk_tokens = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
@@ -2967,6 +2976,8 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
     const t_load0 = metal.profiler.hostTimeNs();
     var engine = serve.Qwen4ServeEngine.create(alloc, &device, Io.Dir.cwd(), io, opts.model_path, .{
         .max_context_tokens = effective_max_ctx,
+        .initial_kv_cap = opts.initial_kv_cap,
+        .load_vision = opts.load_vision,
         .prefill_chunk = effective_prefill_chunk,
         .kv_precision = effective_kv_quant,
         .draft_mode = effective_draft_mode,
