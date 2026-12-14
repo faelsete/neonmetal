@@ -19,7 +19,7 @@
 >
 > NeonMetal is an active research and systems-engineering fork derived from [`CerebralCoding/refract`](https://github.com/CerebralCoding/refract) under the Apache License, Version 2.0, tailored for running frontier-class `35B` MoE models (`256K+` context, Vision, and `DFlash-2` speculative decoding) on **24 GB Apple Silicon Macs** with zero swap pressure. Binary checkpoint layouts (`.rfrt` / `.rfkv`), CLI flags, and Metal 4 kernels may evolve rapidly.
 
-**NeonMetal** is a native **Zig + Metal 4** LLM inference engine for **Apple Silicon** (`macOS 26.0+ arm64`), engineered to break the 24 GB Unified Memory barrier without sacrificing model quality or context length. By combining **HINT8-PC** trunk weights, **HINT4L (NF4_I8 B256)** MoE experts, an NVMe-backed **LRU Expert Store**, **`MFlash-Metal`** (`0-ULP` paged KV cache), and **Persistent SSD KV Cache (`RFKV0001`)**, NeonMetal runs **Qwen4-35B-A3B** at **`256K+` context** in **`~12.59 GiB` VRAM** at **`31–44 tok/s`** on a base **MacBook Pro M5 24 GB**.
+**NeonMetal** is a native **Zig + Metal 4** LLM inference engine for **Apple Silicon** (`macOS 26.0+ arm64`), engineered to break the 24 GB Unified Memory barrier without sacrificing model quality or context length. By combining **HINT8-PC** trunk weights, **HINT4L (NF4_I8 B256)** MoE experts, an NVMe-backed **LRU Expert Store**, **`MFlash-Metal`** (`0-ULP` paged KV cache), and **Persistent SSD KV Cache (`RFKV0002`)**, NeonMetal runs **Qwen4-35B-A3B** at **`256K+` context** in **`~12.59 GiB` VRAM** at **`31–44 tok/s`** on a base **MacBook Pro M5 24 GB**.
 
 ---
 
@@ -55,9 +55,9 @@ NeonMetal inherits the clean-room Zig + Metal 4 NAX core from `CerebralCoding/re
 - Implemented in `src/qwen4/mflash_kv.zig` (`Phase 2B`), `MFlash-Metal` maintains an O(1) LRU hot pool of `16,384` `i8` Group-64 KV tokens in unified memory while keeping the native Qwen Sparse Attention (QSA) block indexer (`idx_block_k`) **100% resident in RAM** (with per-layer `idx_raw_k` replaced by tail+scratch and tiled `idx_scores_buf` from `Phase 1`, saving `-1.56 GiB` at `256K`).
 - Cold KV blocks spill and reload transparently to APFS via `F_NOCACHE` I/O with **bit-exact `0-ULP` parity**, compressing `256K` KV memory from **`4.36 GiB` → `~390 MiB`** (**`-91.3%`**) and unlocking `512K`/`1M` scaling paths.
 
-### 5. Persistent SSD KV Cache (`--kv-cache-dir`, `RFKV0001`, `0-ULP`)
-- Implemented in `src/qwen4/kv_disk_cache.zig` (`Phase 2A`), sessions above `--kv-cache-min-tokens` (default `4096`) persist deterministically in `RFKV0001` format using `F_NOCACHE` I/O, isolated by `model_fingerprint`, with configurable TTL (`--kv-cache-ttl-days 7`) and bounded LRU eviction (`--kv-cache-max-gib 50`).
-- Enables **`256K+` session resume in ~1–2s** with zero re-prefill and `0-ULP` numerical equivalence.
+### 5. Persistent SSD KV Cache (`--kv-cache-dir`, `RFKV0002`, `0-ULP`)
+- Implemented in `src/qwen4/kv_disk_cache.zig` (`Phase 2A` + `DFlash-2` state persistence), sessions above `--kv-cache-min-tokens` (default `4096`) persist deterministically in `RFKV0002` format using `F_NOCACHE` I/O, isolated by `model_fingerprint`, with configurable TTL (`--kv-cache-ttl-days 7`) and bounded LRU eviction (`--kv-cache-max-gib 50`).
+- Also persists and restores the `DFlash-2` drafter KV rings across disk cache hits, allowing sessions to resume at **`35–44 tok/s`** without losing speculative decoding, alongside zero re-prefill and `0-ULP` numerical equivalence.
 
 ### 6. Zero-Leak Metal 4 OpenAI Server
 - Explicit `@autoreleasepool` draining across every hot path in `src/metal/bridge.m`, `gpuWorkerMainQwen4`, and `runQwen4ContinuousBatch`, plus `kv_cap` shrinking on session reset (`62e7b82`) — eliminating Objective-C/Metal memory growth over long-running agent sessions.
@@ -78,7 +78,7 @@ Measured on **Apple MacBook Pro M5 (24 GB Unified Memory)** running **Qwen4-35B-
 | **Decode Speed (`DFlash-2` cascade, `--draft-k 3`)** | — | **`31–44 tok/s`** | Interactive speed for 35B MoE on 24 GB |
 | **QSA Indexer Memory at `256K` (Phase 1 Fix A+B)** | `~1.95 GiB` | **`~390 MiB` total `256K` KV** | **`-1.56 GiB`** (`0-ULP`) |
 | **`256K` Context KV RAM (`MFlash-Metal --kv-hot-tokens 16384`)** | `4.36 GiB` | **`~390 MiB`** | **`-91.3%` RAM** (`0-ULP`, APFS `F_NOCACHE`) |
-| **Cold `256K+` Session Resume (`RFKV0001` SSD KV Cache)** | Full re-prefill | **`~1–2 s`** | Instant resume (`0-ULP`, TTL 7d / 50 GiB LRU) |
+| **Cold `256K+` Session Resume (`RFKV0002` SSD KV Cache)** | Full re-prefill | **`~1–2 s` (`35–44 tok/s`)** | Instant resume with `DFlash-2` state preserved (`0-ULP`, TTL 7d / 50 GiB LRU) |
 
 ---
 
@@ -104,7 +104,7 @@ Measured on **Apple MacBook Pro M5 (24 GB Unified Memory)** running **Qwen4-35B-
 | **MoE Verify `M=4` on Base M5 (10-Core GPU)** | Original `down_inject_dedup` & redundant NF4 unpacking | `50%` of SIMD lanes sat idle in `down_inject_dedup` plus redundant NF4 unpack work per pass | Rewrote and optimized Metal 4 MoE verify kernels (32-lane utilization in `qwen4_moe_down_inject_dedup_*` and unpack-once `gate`/`up`) | **`-15.47 ms`** (**`-29%`** latency in MoE verify) |
 | **Long-Session Memory Leak** | Unpooled Objective-C/Metal allocations in Zig worker threads; monotonic `kv_cap` / `batch_slots` | Memory grew from **`12.94 GiB → 37 GiB`** (**`25.84 GiB` swap**) over long sessions because Zig worker threads never drained `@autoreleasepool` and `kv_cap` / `batch_slots` never shrank | Added explicit `@autoreleasepool` across all hot paths in `src/metal/bridge.m` + `gpuWorkerMainQwen4` loop + buffer shrinking in `reset()` | Flat RSS across multi-hour agent sessions (`0` swap) |
 | **`256K` Context KV Cache RAM** | Full resident KV + un-tiled QSA indexer (`4.36 GiB` at `256K`) | `idx_raw_k` retained the full sequence (`640 MiB`) and `idx_scores_buf` allocated `4096` queries (`1 GiB`) | Phase 1 Fix A+B (`-1.56 GiB`, `0-ULP`) + **`MFlash-Metal`** (`--kv-hot-tokens 16384`, inspired by `RubenTorney/tarkh`, keeping `0-ULP` `i8` Group-64 + native QSA 100% in RAM + `F_NOCACHE` APFS spill/reload) | **`~390 MiB` at `256K`** (**`-91.3%`** KV RAM, `0-ULP`) |
-| **Re-Prefill Latency on `256K+` Resume** | Ephemeral in-memory KV only | Restarting the server or switching chats discarded KV state and forced a full `256K+` re-prefill | Built **Persistent SSD KV Cache** (`src/qwen4/kv_disk_cache.zig`, `RFKV0001`, `F_NOCACHE`, 7d TTL, 50 GiB LRU, isolated by `model_fingerprint`) | **`~1–2 s`** session resume (`0-ULP`) |
+| **Re-Prefill Latency on `256K+` Resume** | Ephemeral in-memory KV only | Restarting the server or switching chats discarded KV state and forced a full `256K+` re-prefill | Built **Persistent SSD KV Cache** (`src/qwen4/kv_disk_cache.zig`, `RFKV0002`, `F_NOCACHE`, `DFlash-2` KV ring persistence, 7d TTL, 50 GiB LRU, isolated by `model_fingerprint`) | **`~1–2 s`** session resume at **`35–44 tok/s`** without losing speculative decoding (`0-ULP`) |
 | **4096-Token Truncation (`guest_session`)** | `shouldUseGuestScope` checked prompt length without output budget | `shouldUseGuestScope` omitted `max_new_tokens`, silently clamping responses at `4096` tokens | Updated `shouldUseGuestScope` to include `max_new_tokens` in total context budget checks | Full long-context generation without silent truncation |
 
 ---
@@ -180,13 +180,13 @@ zig build test --summary all
 - `src/qwen4/` — `Qwen4-35B-A3B` MoE (`qwen4-moe`) runtime:
   - `expert_cache.zig` — Per-layer LRU Expert Store (`--expert-slots`) with parallel NVMe `pread`
   - `mflash_kv.zig` — `MFlash-Metal` (`--kv-hot-tokens`) O(1) LRU KV pool + `F_NOCACHE` APFS spill/reload (`0-ULP`)
-  - `kv_disk_cache.zig` — Persistent SSD KV Cache (`RFKV0001`, TTL/LRU eviction, `0-ULP`)
+  - `kv_disk_cache.zig` — Persistent SSD KV Cache (`RFKV0002` with `DFlash-2` KV ring persistence, TTL/LRU eviction, `0-ULP`)
   - `convert.zig` — Native HF `BF16` & 8-bit MLX → `HINT8-PC` + `HINT4L` converter
   - `session.zig`, `metal_weights.zig`, `metal_kernels.zig` — Continuous batched Metal 4 runtime, `--cpu-embed`, `--vision-on-demand`, tiled QSA indexer
 - `src/qwen38/`, `src/photon/` — `Qwen3.8-27B` / `Qwen3.5` Hybrid PHOTON and `photon-hierarchical` engines
 - `src/serve/` — OpenAI-compatible HTTP/1.1 + SSE server (`SO_NOSIGPIPE`, SIMD JSON escape, Jinja2 templates, tool calling)
 - `kernels/` — Metal 4 (`metal4.0` / `metal4.1`) compute kernels (`qwen4_moe.metal`, `photon_int8.metal`, `photon_ops.metal`, etc.)
-- `tests/` — Verification suites covering core ABI, `HINT4L`, `MFlash-Metal`, `RFKV0001`, Metal 4 parity, and serving
+- `tests/` — Verification suites covering core ABI, `HINT4L`, `MFlash-Metal`, `RFKV0002`, Metal 4 parity, and serving
 - `docs/` — [CHECKPOINT_SCHEMA.md](docs/CHECKPOINT_SCHEMA.md), [TENSOR_ABI.md](docs/TENSOR_ABI.md), [PHOTON_SPEC.md](docs/PHOTON_SPEC.md), [PROVENANCE.md](docs/PROVENANCE.md)
 
 ---
