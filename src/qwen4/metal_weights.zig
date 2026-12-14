@@ -14,6 +14,7 @@ const Qwen4Config = config_mod.Qwen4Config;
 const Qwen4HostWeights = config_mod.Qwen4HostWeights;
 const AffineG64HostMatrix = config_mod.AffineG64HostMatrix;
 const Hint8HostMatrix = config_mod.Hint8HostMatrix;
+const Hint4lHostMatrix = config_mod.Hint4lHostMatrix;
 const Q4RfrtFile = rfrt_io.Q4RfrtFile;
 const Qwen4EngramMmap = rfrt_io.Qwen4EngramMmap;
 const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
@@ -222,6 +223,20 @@ pub const MetalHint8Weight = struct {
         };
     }
 
+    pub fn uploadFromHint4lHost(device: *Device, mat: *const Hint4lHostMatrix) MetalError!MetalHint8Weight {
+        var w = try allocSharedCopy(device, mat.weight);
+        errdefer w.deinit();
+        const s = try allocSharedCopy(device, std.mem.sliceAsBytes(mat.scales));
+        return .{
+            .num_experts = mat.num_experts,
+            .rows_per_expert = mat.rows_per_expert,
+            .cols = mat.cols,
+            .weight = w,
+            .scales = s,
+            .seed = mat.seed,
+        };
+    }
+
     /// Uploads a dense (`num_experts == 1`) HINT8 matrix padded to `padded_rows` (>= `mat.rows_per_expert`)
     /// so W8A8 NAX `SG_N=64` tiles hit 100% interior fast paths.
     pub fn uploadFromHostPadded(device: *Device, mat: *const Hint8HostMatrix, padded_rows: usize) MetalError!MetalHint8Weight {
@@ -317,11 +332,14 @@ pub const MetalQsaWeights = struct {
     }
 };
 
+pub const MetalHint4lWeight = MetalHint8Weight;
+
 pub const MetalMoeWeights = struct {
     router_gate: Buffer, // [num_experts, D] bf16
-    experts_gate: MetalHint8Weight, // [E, moe_ff, D] HINT8-B256
-    experts_up: MetalHint8Weight, // [E, moe_ff, D] HINT8-B256
-    experts_down: MetalHint8Weight, // [E, D, moe_ff] HINT8-B256
+    experts_gate: MetalHint8Weight, // [E, moe_ff, D] HINT8-PC or HINT4L-B256 (when is_hint4l)
+    experts_up: MetalHint8Weight, // [E, moe_ff, D] HINT8-PC or HINT4L-B256 (when is_hint4l)
+    experts_down: MetalHint8Weight, // [E, D, moe_ff] HINT8-PC or HINT4L-B256 (when is_hint4l)
+    is_hint4l: bool = false,
     shared_gate_up_bank: StackedHint8Bank, // [shared_gate; shared_up]
     shared_down: MetalHint8Weight, // [D, shared_ff]
     shared_expert_gate: Buffer, // [D] bf16
@@ -594,7 +612,11 @@ pub const Qwen4MetalWeights = struct {
         };
     }
 
-    /// Loads a `qwen4-moe` HINT8-B256 `.rfrt` checkpoint directly into Metal unified memory using
+    pub const LoadOptions = struct {
+        load_vision: bool = true,
+    };
+
+    /// Loads a `qwen4-moe` HINT8-PC (or hybrid HINT4L MoE) `.rfrt` checkpoint directly into Metal unified memory using
     /// 8 parallel `pread` workers for Zone 0 (GPU weights + optional 27-layer Vision tower)
     /// and zero-copy `mmap` for Zone 1 (CPU Engram tables).
     pub fn loadFromRfrt(
@@ -603,6 +625,17 @@ pub const Qwen4MetalWeights = struct {
         dir: Io.Dir,
         io: Io,
         rfrt_path: []const u8,
+    ) !Qwen4MetalWeights {
+        return loadFromRfrtWithOptions(allocator, device, dir, io, rfrt_path, .{});
+    }
+
+    pub fn loadFromRfrtWithOptions(
+        allocator: std.mem.Allocator,
+        device: *Device,
+        dir: Io.Dir,
+        io: Io,
+        rfrt_path: []const u8,
+        opts: LoadOptions,
     ) !Qwen4MetalWeights {
         var rfrt = try Q4RfrtFile.open(allocator, dir, io, rfrt_path);
         errdefer rfrt.deinit();
@@ -683,6 +716,20 @@ pub const Qwen4MetalWeights = struct {
             fn queueHint8(self: *@This(), prefix: []const u8, num_experts: usize, rows_per_expert: usize, cols: usize) !MetalHint8Weight {
                 var nb: [128]u8 = undefined;
                 var w = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable, .i8);
+                errdefer w.deinit();
+                const s = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable, .f32);
+                return .{
+                    .num_experts = num_experts,
+                    .rows_per_expert = rows_per_expert,
+                    .cols = cols,
+                    .weight = w,
+                    .scales = s,
+                };
+            }
+
+            fn queueHint4l(self: *@This(), prefix: []const u8, num_experts: usize, rows_per_expert: usize, cols: usize) !MetalHint8Weight {
+                var nb: [128]u8 = undefined;
+                var w = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.weight", .{prefix}) catch unreachable, .u4_nf4);
                 errdefer w.deinit();
                 const s = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.scales", .{prefix}) catch unreachable, .f32);
                 return .{
@@ -885,13 +932,23 @@ pub const Qwen4MetalWeights = struct {
                 var mlp_hc = try self.queueHc(std.fmt.bufPrint(&nb, "{s}.mlp_hc", .{prefix}) catch unreachable, c, true);
                 errdefer mlp_hc.deinit();
 
+                const is_h4l = self.file.header.hasMoeHint4l();
                 var gate = try self.queueBuf(std.fmt.bufPrint(&nb, "{s}.moe.gate", .{prefix}) catch unreachable, .bf16);
                 errdefer gate.deinit();
-                var eg = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                var eg = if (is_h4l)
+                    try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d)
+                else
+                    try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_gate", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
                 errdefer eg.deinit();
-                var eu = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                var eu = if (is_h4l)
+                    try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d)
+                else
+                    try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_up", .{prefix}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
                 errdefer eu.deinit();
-                var ed = try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
+                var ed = if (is_h4l)
+                    try self.queueHint4l(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size)
+                else
+                    try self.queueHint8(std.fmt.bufPrint(&nb, "{s}.moe.exp_down", .{prefix}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
                 errdefer ed.deinit();
 
                 var sp0: [128]u8 = undefined;
@@ -917,6 +974,7 @@ pub const Qwen4MetalWeights = struct {
                         .experts_gate = eg,
                         .experts_up = eu,
                         .experts_down = ed,
+                        .is_hint4l = is_h4l,
                         .shared_gate_up_bank = sh_gu,
                         .shared_down = sd,
                         .shared_expert_gate = seg,
@@ -1003,7 +1061,7 @@ pub const Qwen4MetalWeights = struct {
 
         var vis: ?qwen38.vision.Qwen38VisionMetalWeights = null;
         errdefer if (vis) |*v| v.deinit();
-        if (cfg.has_vision and rfrt.find("vision.patch_embed.w") != null) {
+        if (opts.load_vision and cfg.has_vision and rfrt.find("vision.patch_embed.w") != null) {
             var vw = try qwen38.vision.Qwen38VisionMetalWeights.allocEmptyShared(allocator, device, cfg.vision_config, .f16);
             errdefer vw.deinit();
             const vbytes = try vw.buf.?.asBytesMut();

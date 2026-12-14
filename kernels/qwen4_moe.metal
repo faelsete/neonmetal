@@ -153,6 +153,108 @@ static inline float dot_f16x16_u4(uint4 a0, uint4 a1, uint4 w4) {
     return dot_f32x16_u4(xv0, xv1, xv2, xv3, w4);
 }
 
+// Canonical HINT4L (`NF4_I8` B256) 16-entry symmetric Gaussian codebook in `constant` address space
+// (NEVER thread-local, avoiding AGX stack spills on runtime nibble indexing!).
+constant float HINT4L_NF4_F32[16] = {
+    -127.0f, -96.0f, -74.0f, -56.0f, -41.0f, -28.0f, -16.0f, -5.0f,
+       5.0f,  16.0f,  28.0f,  41.0f,  56.0f,  74.0f,  96.0f, 127.0f
+};
+
+constant int8_t HINT4L_NF4_I8[16] = {
+    -127, -96, -74, -56, -41, -28, -16, -5,
+       5,  16,  28,  41,  56,  74,  96, 127
+};
+
+// Exact 4-step midpoint search matching CPU `quantizeNf4Nibble` bit-for-bit.
+static inline uchar nf4_quantize_nibble(float v) {
+    if (v > 0.0f) {
+        if (v > 48.5f) {
+            return (v > 85.0f) ? ((v > 111.5f) ? 15u : 14u) : ((v > 65.0f) ? 13u : 12u);
+        } else {
+            return (v > 22.0f) ? ((v > 34.5f) ? 11u : 10u) : ((v > 10.5f) ? 9u : 8u);
+        }
+    } else {
+        if (v > -48.5f) {
+            return (v > -22.0f) ? ((v > -10.5f) ? 7u : 6u) : ((v > -34.5f) ? 5u : 4u);
+        } else {
+            return (v > -85.0f) ? ((v > -65.0f) ? 3u : 2u) : ((v > -111.5f) ? 1u : 0u);
+        }
+    }
+}
+
+// Fast 8-element dot product: 2 x float4 against 8 packed NF4 nibbles in 1 uint (4 bytes).
+static inline float dot_f32x8_nf4_u32(float4 xv0, float4 xv1, uint w) {
+    const float4 w0 = float4(
+        HINT4L_NF4_F32[ w        & 0xFu],
+        HINT4L_NF4_F32[(w >>  4) & 0xFu],
+        HINT4L_NF4_F32[(w >>  8) & 0xFu],
+        HINT4L_NF4_F32[(w >> 12) & 0xFu]);
+    const float4 w1 = float4(
+        HINT4L_NF4_F32[(w >> 16) & 0xFu],
+        HINT4L_NF4_F32[(w >> 20) & 0xFu],
+        HINT4L_NF4_F32[(w >> 24) & 0xFu],
+        HINT4L_NF4_F32[(w >> 28) & 0xFu]);
+    return dot(xv0, w0) + dot(xv1, w1);
+}
+
+// Fast 32-element dot product: streams 8 x float4 from `x4 + x_off` against 32 NF4 nibbles in `uint4 w4` (16 bytes).
+static inline float dot_f32x32_nf4_u4(device const float4* x4, uint x_off, uint4 w4) {
+    float acc = dot_f32x8_nf4_u32(x4[x_off + 0u], x4[x_off + 1u], w4.x);
+    acc += dot_f32x8_nf4_u32(x4[x_off + 2u], x4[x_off + 3u], w4.y);
+    acc += dot_f32x8_nf4_u32(x4[x_off + 4u], x4[x_off + 5u], w4.z);
+    acc += dot_f32x8_nf4_u32(x4[x_off + 6u], x4[x_off + 7u], w4.w);
+    return acc;
+}
+
+// Fast 8-element FP16-activation x NF4-weight dot product (8 halfs in 1 uint4 against 8 nibbles in 1 uint).
+static inline float dot_f16x8_nf4_u32(uint4 a, uint w) {
+    const float4 xv0 = float4(as_type<half4>(a.xy));
+    const float4 xv1 = float4(as_type<half4>(a.zw));
+    return dot_f32x8_nf4_u32(xv0, xv1, w);
+}
+
+// Fast 32-element FP16-activation x NF4-weight dot product: 4 x uint4 (32 halfs) against uint4 w4 (32 NF4 nibbles).
+static inline float dot_f16x32_nf4_u4(device const uint4* a4, uint a_off, uint4 w4) {
+    float acc = dot_f16x8_nf4_u32(a4[a_off + 0u], w4.x);
+    acc += dot_f16x8_nf4_u32(a4[a_off + 1u], w4.y);
+    acc += dot_f16x8_nf4_u32(a4[a_off + 2u], w4.z);
+    acc += dot_f16x8_nf4_u32(a4[a_off + 3u], w4.w);
+    return acc;
+}
+
+// Unpacks 32 NF4 nibbles from `uint4 w4` (16 bytes) into 32 contiguous `int8_t`s in threadgroup memory.
+static inline void unpack_nf4_u4_to_tg_i8(uint4 w4, threadgroup int8_t* dst) {
+    const char4 c0 = char4(
+        HINT4L_NF4_I8[ w4.x        & 0xFu], HINT4L_NF4_I8[(w4.x >>  4) & 0xFu],
+        HINT4L_NF4_I8[(w4.x >>  8) & 0xFu], HINT4L_NF4_I8[(w4.x >> 12) & 0xFu]);
+    const char4 c1 = char4(
+        HINT4L_NF4_I8[(w4.x >> 16) & 0xFu], HINT4L_NF4_I8[(w4.x >> 20) & 0xFu],
+        HINT4L_NF4_I8[(w4.x >> 24) & 0xFu], HINT4L_NF4_I8[(w4.x >> 28) & 0xFu]);
+    const char4 c2 = char4(
+        HINT4L_NF4_I8[ w4.y        & 0xFu], HINT4L_NF4_I8[(w4.y >>  4) & 0xFu],
+        HINT4L_NF4_I8[(w4.y >>  8) & 0xFu], HINT4L_NF4_I8[(w4.y >> 12) & 0xFu]);
+    const char4 c3 = char4(
+        HINT4L_NF4_I8[(w4.y >> 16) & 0xFu], HINT4L_NF4_I8[(w4.y >> 20) & 0xFu],
+        HINT4L_NF4_I8[(w4.y >> 24) & 0xFu], HINT4L_NF4_I8[(w4.y >> 28) & 0xFu]);
+    *reinterpret_cast<threadgroup uint4*>(dst) = uint4(
+        as_type<uint>(c0), as_type<uint>(c1), as_type<uint>(c2), as_type<uint>(c3));
+
+    const char4 c4 = char4(
+        HINT4L_NF4_I8[ w4.z        & 0xFu], HINT4L_NF4_I8[(w4.z >>  4) & 0xFu],
+        HINT4L_NF4_I8[(w4.z >>  8) & 0xFu], HINT4L_NF4_I8[(w4.z >> 12) & 0xFu]);
+    const char4 c5 = char4(
+        HINT4L_NF4_I8[(w4.z >> 16) & 0xFu], HINT4L_NF4_I8[(w4.z >> 20) & 0xFu],
+        HINT4L_NF4_I8[(w4.z >> 24) & 0xFu], HINT4L_NF4_I8[(w4.z >> 28) & 0xFu]);
+    const char4 c6 = char4(
+        HINT4L_NF4_I8[ w4.w        & 0xFu], HINT4L_NF4_I8[(w4.w >>  4) & 0xFu],
+        HINT4L_NF4_I8[(w4.w >>  8) & 0xFu], HINT4L_NF4_I8[(w4.w >> 12) & 0xFu]);
+    const char4 c7 = char4(
+        HINT4L_NF4_I8[(w4.w >> 16) & 0xFu], HINT4L_NF4_I8[(w4.w >> 20) & 0xFu],
+        HINT4L_NF4_I8[(w4.w >> 24) & 0xFu], HINT4L_NF4_I8[(w4.w >> 28) & 0xFu]);
+    *reinterpret_cast<threadgroup uint4*>(dst + 16) = uint4(
+        as_type<uint>(c4), as_type<uint>(c5), as_type<uint>(c6), as_type<uint>(c7));
+}
+
 struct RotateF16Params {
     uint m;
     uint k;
@@ -347,6 +449,145 @@ kernel void qwen4_bf16_to_hint8_pc(
     }
     if (simd_id == 0u && simd_lane == 0u) {
         dst_s[abs_row] = scale;
+    }
+}
+
+// Converts MLX Affine-U8-G64 `[num_experts * rows_per_expert, cols]` into
+// HINT4L (`NF4_I8` B256) packed `uchar [total_rows, cols / 2]` + per-expert block-major `f32 [num_experts, num_blocks, rows_per_expert]`.
+// Grid: (num_blocks, ceil(total_rows / 4), 1), TG: (128, 1, 1) -> 1 SG per (row, 256-block).
+kernel void qwen4_a8g64_to_hint4l_b256(
+    device const uchar* src_w         [[buffer(0)]],
+    device const ushort* src_s        [[buffer(1)]],
+    device const ushort* src_b        [[buffer(2)]],
+    device uchar* dst_w               [[buffer(3)]],
+    device float* dst_s               [[buffer(4)]],
+    constant ConvertHint8Params& p    [[buffer(5)]],
+    uint2 tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]])
+{
+    const uint g = tg_id.x;
+    const uint abs_row = tg_id.y * 4u + simd_id;
+    const uint total_rows = p.num_experts * p.rows_per_expert;
+    if (g >= p.num_blocks || abs_row >= total_rows) return;
+
+    const uint e = abs_row / p.rows_per_expert;
+    const uint r = abs_row - e * p.rows_per_expert;
+    const uint col_base = g * 256u + simd_lane * 8u;
+    const uint affine_g = g * 4u + (simd_lane >> 3);
+
+    const ulong w_off = (ulong)abs_row * (ulong)p.cols + (ulong)col_base;
+    const ulong sb_off = (ulong)abs_row * (ulong)p.groups + (ulong)affine_g;
+    const float sc = bf16_to_f32(src_s[sb_off]);
+    const float bi = bf16_to_f32(src_b[sb_off]);
+
+    const uchar4 u0 = *reinterpret_cast<device const uchar4*>(src_w + w_off);
+    const uchar4 u1 = *reinterpret_cast<device const uchar4*>(src_w + w_off + 4u);
+    const float4 f0 = fma(float4(u0), sc, bi);
+    const float4 f1 = fma(float4(u1), sc, bi);
+
+    float v[8] = {
+        f0.x * hadamard_sign_f32(col_base + 0u, p.seed),
+        f0.y * hadamard_sign_f32(col_base + 1u, p.seed),
+        f0.z * hadamard_sign_f32(col_base + 2u, p.seed),
+        f0.w * hadamard_sign_f32(col_base + 3u, p.seed),
+        f1.x * hadamard_sign_f32(col_base + 4u, p.seed),
+        f1.y * hadamard_sign_f32(col_base + 5u, p.seed),
+        f1.z * hadamard_sign_f32(col_base + 6u, p.seed),
+        f1.w * hadamard_sign_f32(col_base + 7u, p.seed),
+    };
+    fwht256_in_register(v, simd_lane);
+
+    float amax = max(max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))),
+                     max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7]))));
+    amax = simd_max(amax);
+    const float scale = amax / 127.0f;
+    const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    const uchar n0 = nf4_quantize_nibble(v[0] * inv_scale);
+    const uchar n1 = nf4_quantize_nibble(v[1] * inv_scale);
+    const uchar n2 = nf4_quantize_nibble(v[2] * inv_scale);
+    const uchar n3 = nf4_quantize_nibble(v[3] * inv_scale);
+    const uchar n4 = nf4_quantize_nibble(v[4] * inv_scale);
+    const uchar n5 = nf4_quantize_nibble(v[5] * inv_scale);
+    const uchar n6 = nf4_quantize_nibble(v[6] * inv_scale);
+    const uchar n7 = nf4_quantize_nibble(v[7] * inv_scale);
+
+    const uchar4 packed = uchar4(
+        (uchar)(n0 | (n1 << 4)),
+        (uchar)(n2 | (n3 << 4)),
+        (uchar)(n4 | (n5 << 4)),
+        (uchar)(n6 | (n7 << 4)));
+    const ulong dst_w_off = (ulong)abs_row * (ulong)(p.cols >> 1) + (ulong)(col_base >> 1);
+    *reinterpret_cast<device uchar4*>(dst_w + dst_w_off) = packed;
+
+    if (simd_lane == 0u) {
+        const ulong s_off = ((ulong)e * (ulong)p.num_blocks + (ulong)g) * (ulong)p.rows_per_expert + (ulong)r;
+        dst_s[s_off] = scale;
+    }
+}
+
+// Converts BF16 `[num_experts * rows_per_expert, cols]` into HINT4L (`NF4_I8` B256).
+kernel void qwen4_bf16_to_hint4l_b256(
+    device const ushort* src_bf16     [[buffer(0)]],
+    device uchar* dst_w               [[buffer(1)]],
+    device float* dst_s               [[buffer(2)]],
+    constant ConvertHint8Params& p    [[buffer(3)]],
+    uint2 tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]])
+{
+    const uint g = tg_id.x;
+    const uint abs_row = tg_id.y * 4u + simd_id;
+    const uint total_rows = p.num_experts * p.rows_per_expert;
+    if (g >= p.num_blocks || abs_row >= total_rows) return;
+
+    const uint e = abs_row / p.rows_per_expert;
+    const uint r = abs_row - e * p.rows_per_expert;
+    const uint col_base = g * 256u + simd_lane * 8u;
+    const ulong off = (ulong)abs_row * (ulong)p.cols + (ulong)col_base;
+
+    const ushort4 b0 = *reinterpret_cast<device const ushort4*>(src_bf16 + off);
+    const ushort4 b1 = *reinterpret_cast<device const ushort4*>(src_bf16 + off + 4u);
+
+    float v[8] = {
+        bf16_to_f32(b0.x) * hadamard_sign_f32(col_base + 0u, p.seed),
+        bf16_to_f32(b0.y) * hadamard_sign_f32(col_base + 1u, p.seed),
+        bf16_to_f32(b0.z) * hadamard_sign_f32(col_base + 2u, p.seed),
+        bf16_to_f32(b0.w) * hadamard_sign_f32(col_base + 3u, p.seed),
+        bf16_to_f32(b1.x) * hadamard_sign_f32(col_base + 4u, p.seed),
+        bf16_to_f32(b1.y) * hadamard_sign_f32(col_base + 5u, p.seed),
+        bf16_to_f32(b1.z) * hadamard_sign_f32(col_base + 6u, p.seed),
+        bf16_to_f32(b1.w) * hadamard_sign_f32(col_base + 7u, p.seed),
+    };
+    fwht256_in_register(v, simd_lane);
+
+    float amax = max(max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))),
+                     max(max(fabs(v[4]), fabs(v[5])), max(fabs(v[6]), fabs(v[7]))));
+    amax = simd_max(amax);
+    const float scale = amax / 127.0f;
+    const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    const uchar n0 = nf4_quantize_nibble(v[0] * inv_scale);
+    const uchar n1 = nf4_quantize_nibble(v[1] * inv_scale);
+    const uchar n2 = nf4_quantize_nibble(v[2] * inv_scale);
+    const uchar n3 = nf4_quantize_nibble(v[3] * inv_scale);
+    const uchar n4 = nf4_quantize_nibble(v[4] * inv_scale);
+    const uchar n5 = nf4_quantize_nibble(v[5] * inv_scale);
+    const uchar n6 = nf4_quantize_nibble(v[6] * inv_scale);
+    const uchar n7 = nf4_quantize_nibble(v[7] * inv_scale);
+
+    const uchar4 packed = uchar4(
+        (uchar)(n0 | (n1 << 4)),
+        (uchar)(n2 | (n3 << 4)),
+        (uchar)(n4 | (n5 << 4)),
+        (uchar)(n6 | (n7 << 4)));
+    const ulong dst_w_off = (ulong)abs_row * (ulong)(p.cols >> 1) + (ulong)(col_base >> 1);
+    *reinterpret_cast<device uchar4*>(dst_w + dst_w_off) = packed;
+
+    if (simd_lane == 0u) {
+        const ulong s_off = ((ulong)e * (ulong)p.num_blocks + (ulong)g) * (ulong)p.rows_per_expert + (ulong)r;
+        dst_s[s_off] = scale;
     }
 }
 
@@ -6628,6 +6869,386 @@ kernel void qwen4_moe_down_inject_h8(
     }
 }
 
+// M = 1 (or generic small-M) 2-row/SG HINT4L (NF4_I8 B256) pre-rotated MoE gate + up + SiLU*up.
+// Grid: (ceil(moe_ff / 8), top_k, M), TG: (128, 1, 1).
+kernel void qwen4_moe_gate_up_silu_h4l(
+    device const float* x_rot      [[buffer(0)]], // [M, D] pre-rotated
+    device const uint* topk_idx    [[buffer(1)]], // [M, top_k]
+    device const uchar* gate_w     [[buffer(2)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* gate_s     [[buffer(3)]], // [E, d_blocks, moe_ff]
+    device const uchar* up_w       [[buffer(4)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* up_s       [[buffer(5)]], // [E, d_blocks, moe_ff]
+    device float* act_out          [[buffer(6)]], // [M, top_k, moe_ff]
+    constant MoeExpertParams& p    [[buffer(7)]],
+    uint3 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]])
+{
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    const uint k_slot = tg_id.y;
+    const uint m = tg_id.z;
+    if (r0 >= p.moe_ff || k_slot >= p.top_k || m >= p.m) return;
+    const bool has_r1 = (r0 + 1u < p.moe_ff);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint e = topk_idx[(ulong)m * (ulong)p.top_k + (ulong)k_slot];
+    const ulong packed_d = (ulong)(p.d >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * packed_d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+
+    device const float4* x4 = reinterpret_cast<device const float4*>(x_rot + (ulong)m * (ulong)p.d);
+    device const uint4* gw0 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* uw0 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* gw1 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r1 * packed_d);
+    device const uint4* uw1 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r1 * packed_d);
+
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+
+    for (uint g = 0u; g < p.d_blocks; g += 4u) {
+        const uint bg = g + blk_q;
+        if (bg < p.d_blocks) {
+            const uint w_idx = (bg << 3) + lane_in_blk;
+            const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.moe_ff;
+            const uint4 wg0 = gw0[w_idx], wu0 = uw0[w_idx];
+            const float sg0 = gate_s[s_off + r0], su0 = up_s[s_off + r0];
+            const uint4 wg1 = has_r1 ? gw1[w_idx] : wg0;
+            const uint4 wu1 = has_r1 ? uw1[w_idx] : wu0;
+            const float sg1 = has_r1 ? gate_s[s_off + r1] : 0.0f;
+            const float su1 = has_r1 ? up_s[s_off + r1] : 0.0f;
+            const uint x_off = (bg << 6) + (lane_in_blk << 3);
+
+            float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+            { const float4 xv0 = x4[x_off + 0u], xv1 = x4[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } }
+            { const float4 xv0 = x4[x_off + 2u], xv1 = x4[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } }
+            { const float4 xv0 = x4[x_off + 4u], xv1 = x4[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } }
+            { const float4 xv0 = x4[x_off + 6u], xv1 = x4[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } }
+            g0 = fma(dg0, sg0, g0);
+            u0 = fma(du0, su0, u0);
+            if (has_r1) {
+                g1 = fma(dg1, sg1, g1);
+                u1 = fma(du1, su1, u1);
+            }
+        }
+    }
+
+    const float fg0 = simd_reduce_sum_xor(g0);
+    const float fu0 = simd_reduce_sum_xor(u0);
+    const float fg1 = has_r1 ? simd_reduce_sum_xor(g1) : 0.0f;
+    const float fu1 = has_r1 ? simd_reduce_sum_xor(u1) : 0.0f;
+    if (simd_lane == 0u) {
+        const ulong base = ((ulong)m * (ulong)p.top_k + (ulong)k_slot) * (ulong)p.moe_ff;
+        act_out[base + r0] = fast_silu(fg0) * fu0;
+        if (has_r1) act_out[base + r1] = fast_silu(fg1) * fu1;
+    }
+}
+
+// Fused M = 1 Router Top-K Selection (E <= 256, K <= 32) + 2-row/SG HINT4L Routed Gate+Up+SiLU.
+// Grid: (ceil(moe_ff / 8), top_k, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_topk_gate_up_silu_h4l(
+    device const float* x_rot         [[buffer(0)]], // [D] pre-rotated
+    device const float* router_logits [[buffer(1)]], // [E]
+    device uint* topk_idx             [[buffer(2)]], // [top_k]
+    device float* topk_w              [[buffer(3)]], // [top_k]
+    device const uchar* gate_w        [[buffer(4)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* gate_s        [[buffer(5)]], // [E, d_blocks, moe_ff]
+    device const uchar* up_w          [[buffer(6)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* up_s          [[buffer(7)]], // [E, d_blocks, moe_ff]
+    device float* act_out             [[buffer(8)]], // [top_k, moe_ff]
+    constant MoeExpertParams& p       [[buffer(9)]],
+    uint2 tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]])
+{
+    const uint k_slot = tg_id.y;
+    if (k_slot >= p.top_k) return;
+
+    threadgroup uint tg_e[1];
+    if (simd_id == 0u) {
+        const uint E = p.num_experts;
+        const uint K = p.top_k;
+        const bool write_meta = (tg_id.x == 0u && k_slot == 0u);
+        const uint n_iters = write_meta ? K : (k_slot + 1u);
+
+        float v0 = (simd_lane +   0u < E) ? router_logits[simd_lane +   0u] : -FLT_MAX;
+        float v1 = (simd_lane +  32u < E) ? router_logits[simd_lane +  32u] : -FLT_MAX;
+        float v2 = (simd_lane +  64u < E) ? router_logits[simd_lane +  64u] : -FLT_MAX;
+        float v3 = (simd_lane +  96u < E) ? router_logits[simd_lane +  96u] : -FLT_MAX;
+        float v4 = (simd_lane + 128u < E) ? router_logits[simd_lane + 128u] : -FLT_MAX;
+        float v5 = (simd_lane + 160u < E) ? router_logits[simd_lane + 160u] : -FLT_MAX;
+        float v6 = (simd_lane + 192u < E) ? router_logits[simd_lane + 192u] : -FLT_MAX;
+        float v7 = (simd_lane + 224u < E) ? router_logits[simd_lane + 224u] : -FLT_MAX;
+
+        uint my_idx = 0u;
+        float my_val = -FLT_MAX;
+        uint chosen_e = 0u;
+
+        for (uint k = 0u; k < n_iters; ++k) {
+            float bv = v0; uint be = simd_lane +   0u;
+            if (v1 > bv) { bv = v1; be = simd_lane +  32u; }
+            if (v2 > bv) { bv = v2; be = simd_lane +  64u; }
+            if (v3 > bv) { bv = v3; be = simd_lane +  96u; }
+            if (v4 > bv) { bv = v4; be = simd_lane + 128u; }
+            if (v5 > bv) { bv = v5; be = simd_lane + 160u; }
+            if (v6 > bv) { bv = v6; be = simd_lane + 192u; }
+            if (v7 > bv) { bv = v7; be = simd_lane + 224u; }
+
+            const float gmax = simd_max(bv);
+            const uint win_e = simd_min((bv == gmax) ? be : 0xffffffffu);
+
+            if (win_e == simd_lane +   0u) v0 = -FLT_MAX;
+            if (win_e == simd_lane +  32u) v1 = -FLT_MAX;
+            if (win_e == simd_lane +  64u) v2 = -FLT_MAX;
+            if (win_e == simd_lane +  96u) v3 = -FLT_MAX;
+            if (win_e == simd_lane + 128u) v4 = -FLT_MAX;
+            if (win_e == simd_lane + 160u) v5 = -FLT_MAX;
+            if (win_e == simd_lane + 192u) v6 = -FLT_MAX;
+            if (win_e == simd_lane + 224u) v7 = -FLT_MAX;
+
+            if (k == k_slot) chosen_e = win_e;
+            if (write_meta && simd_lane == k) {
+                my_idx = win_e;
+                my_val = gmax;
+            }
+        }
+        if (simd_lane == 0u) tg_e[0] = chosen_e;
+        if (write_meta) {
+            const float max_v = simd_broadcast(my_val, 0u);
+            const float ex = (simd_lane < K) ? exp(my_val - max_v) : 0.0f;
+            const float sum_e = simd_sum(ex);
+            if (simd_lane < K) {
+                topk_idx[simd_lane] = my_idx;
+                topk_w[simd_lane] = ex / sum_e;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    if (r0 >= p.moe_ff) return;
+    const bool has_r1 = (r0 + 1u < p.moe_ff);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint e = tg_e[0];
+    const ulong packed_d = (ulong)(p.d >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * packed_d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+
+    device const float4* x4 = reinterpret_cast<device const float4*>(x_rot);
+    device const uint4* gw0 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* uw0 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* gw1 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r1 * packed_d);
+    device const uint4* uw1 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r1 * packed_d);
+
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+
+    for (uint g = 0u; g < p.d_blocks; g += 4u) {
+        const uint bg = g + blk_q;
+        if (bg < p.d_blocks) {
+            const uint w_idx = (bg << 3) + lane_in_blk;
+            const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.moe_ff;
+            const uint4 wg0 = gw0[w_idx], wu0 = uw0[w_idx];
+            const float sg0 = gate_s[s_off + r0], su0 = up_s[s_off + r0];
+            const uint4 wg1 = has_r1 ? gw1[w_idx] : wg0;
+            const uint4 wu1 = has_r1 ? uw1[w_idx] : wu0;
+            const float sg1 = has_r1 ? gate_s[s_off + r1] : 0.0f;
+            const float su1 = has_r1 ? up_s[s_off + r1] : 0.0f;
+            const uint x_off = (bg << 6) + (lane_in_blk << 3);
+
+            float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+            { const float4 xv0 = x4[x_off + 0u], xv1 = x4[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } }
+            { const float4 xv0 = x4[x_off + 2u], xv1 = x4[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } }
+            { const float4 xv0 = x4[x_off + 4u], xv1 = x4[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } }
+            { const float4 xv0 = x4[x_off + 6u], xv1 = x4[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } }
+            g0 = fma(dg0, sg0, g0);
+            u0 = fma(du0, su0, u0);
+            if (has_r1) {
+                g1 = fma(dg1, sg1, g1);
+                u1 = fma(du1, su1, u1);
+            }
+        }
+    }
+
+    const float fg0 = simd_reduce_sum_xor(g0);
+    const float fu0 = simd_reduce_sum_xor(u0);
+    const float fg1 = has_r1 ? simd_reduce_sum_xor(g1) : 0.0f;
+    const float fu1 = has_r1 ? simd_reduce_sum_xor(u1) : 0.0f;
+    if (simd_lane == 0u) {
+        const ulong base = (ulong)k_slot * (ulong)p.moe_ff;
+        act_out[base + r0] = fast_silu(fg0) * fu0;
+        if (has_r1) act_out[base + r1] = fast_silu(fg1) * fu1;
+    }
+}
+
+// Fused M = 1 2-row/SG HINT4L (NF4_I8 B256) routed MoE down + HINT8-PC shared expert down + HC inject.
+// Grid: (ceil(D / 8), 1, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_down_inject_h4l(
+    device const float* moe_act_rot [[buffer(0)]], // [top_k, moe_ff] pre-rotated
+    device const uint* topk_idx     [[buffer(1)]], // [top_k]
+    device const float* topk_w      [[buffer(2)]], // [top_k]
+    device const uchar* down_w      [[buffer(3)]], // [E, D, moe_ff / 2] packed NF4
+    device const float* down_s      [[buffer(4)]], // [E, ff_blocks, D]
+    device const float* sh_act_rot  [[buffer(5)]], // [shared_ff] pre-rotated
+    device const float* sh_gate     [[buffer(6)]], // [1]
+    device const char* sh_down_w    [[buffer(7)]], // [D, shared_ff] HINT8-PC
+    device const float* sh_down_s   [[buffer(8)]], // [D] HINT8-PC per-channel
+    device const float* hc_inject   [[buffer(9)]], // [hc_count]
+    device float* hyper             [[buffer(10)]],// [hc_count, D] in-place
+    constant MoeExpertParams& p     [[buffer(11)]],
+    uint tg_id                      [[threadgroup_position_in_grid]],
+    uint simd_lane                  [[thread_index_in_simdgroup]],
+    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    const uint r0 = tg_id * 8u + simd_id * 2u;
+    if (r0 >= p.d) return;
+    const bool has_r1 = (r0 + 1u < p.d);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    float tot0 = 0.0f;
+    float tot1 = 0.0f;
+
+    if (p.ff_blocks == 2u && (p.top_k & 1u) == 0u) {
+        const uint lane_in_blk = simd_lane & 7u;
+        const uint blk_in_exp = (simd_lane >> 3) & 1u;
+        const uint exp_half = simd_lane >> 4;
+        const uint w_idx = (blk_in_exp << 3) + lane_in_blk;
+        const uint x_off = (blk_in_exp << 6) + (lane_in_blk << 3);
+        const ulong exp_w_stride = (ulong)p.d * 256ul;
+        const ulong exp_s_stride = (ulong)p.d * 2ul;
+        const ulong s_blk_off = (ulong)blk_in_exp * (ulong)p.d;
+        uint k_slot = 0u;
+        while (k_slot + 3u < p.top_k) {
+            const uint kA = k_slot + exp_half;
+            const uint kB = k_slot + 2u + exp_half;
+            const uint eA = topk_idx[kA];
+            const uint eB = topk_idx[kB];
+            const float wtA = topk_w[kA];
+            const float wtB = topk_w[kB];
+
+            const ulong ewA = (ulong)eA * exp_w_stride;
+            const ulong ewB = (ulong)eB * exp_w_stride;
+            const ulong esA = (ulong)eA * exp_s_stride + s_blk_off;
+            const ulong esB = (ulong)eB * exp_s_stride + s_blk_off;
+
+            const uint4 wA_r0 = reinterpret_cast<device const uint4*>(down_w + ewA + (ulong)r0 * 256ul)[w_idx];
+            const uint4 wB_r0 = reinterpret_cast<device const uint4*>(down_w + ewB + (ulong)r0 * 256ul)[w_idx];
+            const float scA_r0 = down_s[esA + r0];
+            const float scB_r0 = down_s[esB + r0];
+            const uint4 wA_r1 = has_r1 ? reinterpret_cast<device const uint4*>(down_w + ewA + (ulong)r1 * 256ul)[w_idx] : wA_r0;
+            const uint4 wB_r1 = has_r1 ? reinterpret_cast<device const uint4*>(down_w + ewB + (ulong)r1 * 256ul)[w_idx] : wB_r0;
+            const float scA_r1 = has_r1 ? down_s[esA + r1] : 0.0f;
+            const float scB_r1 = has_r1 ? down_s[esB + r1] : 0.0f;
+
+            {
+                device const float4* a4 = reinterpret_cast<device const float4*>(moe_act_rot + (ulong)kA * 512ul);
+                float d0 = 0.0f, d1 = 0.0f;
+                { const float4 xv0 = a4[x_off + 0u], xv1 = a4[x_off + 1u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wA_r0.x); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wA_r1.x); }
+                { const float4 xv0 = a4[x_off + 2u], xv1 = a4[x_off + 3u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wA_r0.y); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wA_r1.y); }
+                { const float4 xv0 = a4[x_off + 4u], xv1 = a4[x_off + 5u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wA_r0.z); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wA_r1.z); }
+                { const float4 xv0 = a4[x_off + 6u], xv1 = a4[x_off + 7u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wA_r0.w); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wA_r1.w); }
+                tot0 = fma(wtA * scA_r0, d0, tot0);
+                if (has_r1) tot1 = fma(wtA * scA_r1, d1, tot1);
+            }
+            {
+                device const float4* a4 = reinterpret_cast<device const float4*>(moe_act_rot + (ulong)kB * 512ul);
+                float d0 = 0.0f, d1 = 0.0f;
+                { const float4 xv0 = a4[x_off + 0u], xv1 = a4[x_off + 1u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wB_r0.x); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wB_r1.x); }
+                { const float4 xv0 = a4[x_off + 2u], xv1 = a4[x_off + 3u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wB_r0.y); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wB_r1.y); }
+                { const float4 xv0 = a4[x_off + 4u], xv1 = a4[x_off + 5u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wB_r0.z); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wB_r1.z); }
+                { const float4 xv0 = a4[x_off + 6u], xv1 = a4[x_off + 7u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, wB_r0.w); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, wB_r1.w); }
+                tot0 = fma(wtB * scB_r0, d0, tot0);
+                if (has_r1) tot1 = fma(wtB * scB_r1, d1, tot1);
+            }
+            k_slot += 4u;
+        }
+        while (k_slot < p.top_k) {
+            const uint my_k = k_slot + exp_half;
+            const uint my_e = topk_idx[my_k];
+            const float wt = topk_w[my_k];
+            const ulong ew = (ulong)my_e * exp_w_stride;
+            const ulong es = (ulong)my_e * exp_s_stride + s_blk_off;
+            const uint4 w_r0 = reinterpret_cast<device const uint4*>(down_w + ew + (ulong)r0 * 256ul)[w_idx];
+            const float sc_r0 = down_s[es + r0];
+            const uint4 w_r1 = has_r1 ? reinterpret_cast<device const uint4*>(down_w + ew + (ulong)r1 * 256ul)[w_idx] : w_r0;
+            const float sc_r1 = has_r1 ? down_s[es + r1] : 0.0f;
+            device const float4* a4 = reinterpret_cast<device const float4*>(moe_act_rot + (ulong)my_k * 512ul);
+            float d0 = 0.0f, d1 = 0.0f;
+            { const float4 xv0 = a4[x_off + 0u], xv1 = a4[x_off + 1u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, w_r0.x); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, w_r1.x); }
+            { const float4 xv0 = a4[x_off + 2u], xv1 = a4[x_off + 3u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, w_r0.y); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, w_r1.y); }
+            { const float4 xv0 = a4[x_off + 4u], xv1 = a4[x_off + 5u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, w_r0.z); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, w_r1.z); }
+            { const float4 xv0 = a4[x_off + 6u], xv1 = a4[x_off + 7u]; d0 += dot_f32x8_nf4_u32(xv0, xv1, w_r0.w); if (has_r1) d1 += dot_f32x8_nf4_u32(xv0, xv1, w_r1.w); }
+            tot0 = fma(wt * sc_r0, d0, tot0);
+            if (has_r1) tot1 = fma(wt * sc_r1, d1, tot1);
+            k_slot += 2u;
+        }
+    } else {
+        const uint lane_in_blk = simd_lane & 7u;
+        const uint blk_q = simd_lane >> 3;
+        const ulong packed_ff = (ulong)(p.moe_ff >> 1);
+        for (uint k_slot = 0u; k_slot < p.top_k; ++k_slot) {
+            const uint e = topk_idx[k_slot];
+            const float wt = topk_w[k_slot];
+            device const float4* a4 = reinterpret_cast<device const float4*>(moe_act_rot + (ulong)k_slot * (ulong)p.moe_ff);
+            const ulong exp_w_base = (ulong)e * (ulong)p.d * packed_ff;
+            const ulong exp_s_base = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
+            device const uint4* dw0 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r0 * packed_ff);
+            device const uint4* dw1 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r1 * packed_ff);
+
+            for (uint g = 0u; g < p.ff_blocks; g += 4u) {
+                const uint bg = g + blk_q;
+                if (bg < p.ff_blocks) {
+                    const uint w_idx = (bg << 3) + lane_in_blk;
+                    const uint x_off = (bg << 6) + (lane_in_blk << 3);
+                    const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.d;
+                    const uint4 wv0 = dw0[w_idx];
+                    const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+                    tot0 = fma(wt * down_s[s_off + r0], dot_f32x32_nf4_u4(a4, x_off, wv0), tot0);
+                    if (has_r1) tot1 = fma(wt * down_s[s_off + r1], dot_f32x32_nf4_u4(a4, x_off, wv1), tot1);
+                }
+            }
+        }
+    }
+
+    // Shared expert down (HINT8-PC per-channel)
+    {
+        const uint lane_in_blk = simd_lane & 15u;
+        const uint blk_half = simd_lane >> 4;
+        device const float4* a4 = reinterpret_cast<device const float4*>(sh_act_rot);
+        device const uint4* dw0 = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)r0 * (ulong)p.shared_ff);
+        device const uint4* dw1 = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)r1 * (ulong)p.shared_ff);
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (uint g = 0u; g < p.sh_ff_blocks; g += 2u) {
+            const uint bg = g + blk_half;
+            if (bg < p.sh_ff_blocks) {
+                const uint x_off = (bg << 6) + (lane_in_blk << 2);
+                const float4 xv0 = a4[x_off + 0u];
+                const float4 xv1 = a4[x_off + 1u];
+                const float4 xv2 = a4[x_off + 2u];
+                const float4 xv3 = a4[x_off + 3u];
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                acc0 += dot_f32x16_u4(xv0, xv1, xv2, xv3, dw0[w_idx]);
+                if (has_r1) acc1 += dot_f32x16_u4(xv0, xv1, xv2, xv3, dw1[w_idx]);
+            }
+        }
+        const float sg = sh_gate[0];
+        tot0 = fma(sg * sh_down_s[r0], acc0, tot0);
+        if (has_r1) tot1 = fma(sg * sh_down_s[r1], acc1, tot1);
+    }
+
+    const float v0 = simd_reduce_sum_xor(tot0);
+    const float v1 = has_r1 ? simd_reduce_sum_xor(tot1) : 0.0f;
+    if (simd_lane == 0u) {
+        for (uint c = 0u; c < p.hc_count; ++c) {
+            const float iv = hc_inject[c];
+            hyper[(ulong)c * (ulong)p.d + (ulong)r0] += iv * v0;
+            if (has_r1) hyper[(ulong)c * (ulong)p.d + (ulong)r1] += iv * v1;
+        }
+    }
+}
+
 // Fused M = 1 2-row/SG HINT8 Inline TG-SRAM FWHT-256 MoE down + shared down + HC inject!
 // Pairs 2 routed experts per step (`ff_blocks == 2` -> 4 blocks rotated simultaneously by all 4 SGs into 4 KiB TG SRAM!),
 // enabling 512-TG Wave-3 gate+up + 64-TG Wave-2 shared SwiGLU with ZERO standalone rotate dispatch and 100% FP32 exactness!
@@ -7059,6 +7680,293 @@ kernel void qwen4_moe_gate_up_silu_dedup_m2_h8(
         const float fg0 = simd_reduce_sum_xor(g0_1) * sg0, fu0 = simd_reduce_sum_xor(u0_1) * su0;
         const float fg1 = has_r1 ? (simd_reduce_sum_xor(g1_1) * sg1) : 0.0f;
         const float fu1 = has_r1 ? (simd_reduce_sum_xor(u1_1) * su1) : 0.0f;
+        if (simd_lane == 0u) {
+            const ulong base = (ulong)sl1 * (ulong)p.moe_ff;
+            act_out[base + r0] = fast_silu(fg0) * fu0;
+            if (has_r1) act_out[base + r1] = fast_silu(fg1) * fu1;
+        }
+    }
+}
+
+// Single-Slot (~80% of experts) 2-row/SG HINT4L MoE gate + up + SiLU*up.
+// Indirectly dispatched with `(ceil(moe_ff / 8), n_single, 1)`, TG: (128, 1, 1).
+kernel void qwen4_moe_gate_up_silu_single_h4l(
+    device const float* x_rot        [[buffer(0)]], // [M, D] pre-rotated
+    device const uint* unique_meta   [[buffer(1)]],
+    device const uchar* gate_w       [[buffer(2)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* gate_s       [[buffer(3)]], // [E, d_blocks, moe_ff]
+    device const uchar* up_w         [[buffer(4)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* up_s         [[buffer(5)]], // [E, d_blocks, moe_ff]
+    device float* act_out            [[buffer(6)]], // [M * top_k, moe_ff]
+    constant MoeExpertParams& p      [[buffer(7)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint u = tg_id.y;
+    const uint n_single = unique_meta[139];
+    if (u >= n_single) return;
+
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    if (r0 >= p.moe_ff) return;
+    const bool has_r1 = (r0 + 1u < p.moe_ff);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint e = unique_meta[1u + u];
+    const uint sl0 = unique_meta[74u + u];
+    const uint m0 = fast_div_topk(sl0, p.top_k);
+
+    const ulong packed_d = (ulong)(p.d >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * packed_d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+    device const uint4* gw0 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* uw0 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* gw1 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r1 * packed_d);
+    device const uint4* uw1 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r1 * packed_d);
+    device const float4* xm0 = reinterpret_cast<device const float4*>(x_rot + (ulong)m0 * (ulong)p.d);
+
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+    for (uint g = 0u; g < p.d_blocks; g += 4u) {
+        const uint bg = g + blk_q;
+        if (bg < p.d_blocks) {
+            const uint w_idx = (bg << 3) + lane_in_blk;
+            const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.moe_ff;
+            const uint4 wg0 = gw0[w_idx], wu0 = uw0[w_idx];
+            const float sg0 = gate_s[s_off + r0], su0 = up_s[s_off + r0];
+            const uint4 wg1 = has_r1 ? gw1[w_idx] : wg0;
+            const uint4 wu1 = has_r1 ? uw1[w_idx] : wu0;
+            const float sg1 = has_r1 ? gate_s[s_off + r1] : 0.0f;
+            const float su1 = has_r1 ? up_s[s_off + r1] : 0.0f;
+            const uint x_off = (bg << 6) + (lane_in_blk << 3);
+
+            float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+            { const float4 xv0 = xm0[x_off + 0u], xv1 = xm0[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } }
+            { const float4 xv0 = xm0[x_off + 2u], xv1 = xm0[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } }
+            { const float4 xv0 = xm0[x_off + 4u], xv1 = xm0[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } }
+            { const float4 xv0 = xm0[x_off + 6u], xv1 = xm0[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } }
+            g0 = fma(dg0, sg0, g0); u0 = fma(du0, su0, u0);
+            if (has_r1) { g1 = fma(dg1, sg1, g1); u1 = fma(du1, su1, u1); }
+        }
+    }
+
+    const float fg0 = simd_reduce_sum_xor(g0), fu0 = simd_reduce_sum_xor(u0);
+    const float fg1 = has_r1 ? simd_reduce_sum_xor(g1) : 0.0f;
+    const float fu1 = has_r1 ? simd_reduce_sum_xor(u1) : 0.0f;
+    if (simd_lane == 0u) {
+        const ulong base = (ulong)sl0 * (ulong)p.moe_ff;
+        act_out[base + r0] = fast_silu(fg0) * fu0;
+        if (has_r1) act_out[base + r1] = fast_silu(fg1) * fu1;
+    }
+}
+
+// Multi-Slot 2-row/SG HINT4L MoE gate + up + SiLU*up (runs CONCURRENTLY with `single_h4l`).
+// Indirectly dispatched with `(ceil(moe_ff / 8), n_multi, 1)`, TG: (128, 1, 1).
+kernel void qwen4_moe_gate_up_silu_dedup_h4l(
+    device const float* x_rot        [[buffer(0)]], // [M, D] pre-rotated
+    device const uint* unique_meta   [[buffer(1)]],
+    device const ulong* unique_masks [[buffer(2)]],
+    device const uchar* gate_w       [[buffer(3)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* gate_s       [[buffer(4)]], // [E, d_blocks, moe_ff]
+    device const uchar* up_w         [[buffer(5)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* up_s         [[buffer(6)]], // [E, d_blocks, moe_ff]
+    device float* act_out            [[buffer(7)]], // [M * top_k, moe_ff]
+    constant MoeExpertParams& p      [[buffer(8)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint n_single = unique_meta[139];
+    const uint u = n_single + tg_id.y;
+    const uint n_uniq = unique_meta[0];
+    if (u >= n_uniq) return;
+
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    if (r0 >= p.moe_ff) return;
+    const bool has_r1 = (r0 + 1u < p.moe_ff);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint e = unique_meta[1u + u];
+    ulong rem = unique_masks[u];
+
+    const ulong packed_d = (ulong)(p.d >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * packed_d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+    device const uint4* gw0 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* uw0 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* gw1 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r1 * packed_d);
+    device const uint4* uw1 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r1 * packed_d);
+
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+
+    while (rem != 0ul) {
+        const uint sl0 = (uint)ctz(rem); rem &= (rem - 1ul);
+        const bool hs1 = (rem != 0ul); const uint sl1 = hs1 ? (uint)ctz(rem) : sl0; if (hs1) rem &= (rem - 1ul);
+        const bool hs2 = (rem != 0ul); const uint sl2 = hs2 ? (uint)ctz(rem) : sl0; if (hs2) rem &= (rem - 1ul);
+        const bool hs3 = (rem != 0ul); const uint sl3 = hs3 ? (uint)ctz(rem) : sl0; if (hs3) rem &= (rem - 1ul);
+
+        const uint m0 = fast_div_topk(sl0, p.top_k);
+        const uint m1 = fast_div_topk(sl1, p.top_k);
+        const uint m2 = fast_div_topk(sl2, p.top_k);
+        const uint m3 = fast_div_topk(sl3, p.top_k);
+
+        float g0_0 = 0.0f, u0_0 = 0.0f, g1_0 = 0.0f, u1_0 = 0.0f;
+        float g0_1 = 0.0f, u0_1 = 0.0f, g1_1 = 0.0f, u1_1 = 0.0f;
+        float g0_2 = 0.0f, u0_2 = 0.0f, g1_2 = 0.0f, u1_2 = 0.0f;
+        float g0_3 = 0.0f, u0_3 = 0.0f, g1_3 = 0.0f, u1_3 = 0.0f;
+
+        for (uint g = 0u; g < p.d_blocks; g += 4u) {
+            const uint bg = g + blk_q;
+            if (bg < p.d_blocks) {
+                const uint w_idx = (bg << 3) + lane_in_blk;
+                const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.moe_ff;
+                const uint4 wg0 = gw0[w_idx], wu0 = uw0[w_idx];
+                const float sg0 = gate_s[s_off + r0], su0 = up_s[s_off + r0];
+                const uint4 wg1 = has_r1 ? gw1[w_idx] : wg0;
+                const uint4 wu1 = has_r1 ? uw1[w_idx] : wu0;
+                const float sg1 = has_r1 ? gate_s[s_off + r1] : 0.0f;
+                const float su1 = has_r1 ? up_s[s_off + r1] : 0.0f;
+                const uint x_off = (bg << 6) + (lane_in_blk << 3);
+
+#define DEDUP_GU2R_H4L(COND, MI, AG0, AU0, AG1, AU1) \
+                if (COND) { \
+                    device const float4* xm = reinterpret_cast<device const float4*>(x_rot + (ulong)(MI) * (ulong)p.d); \
+                    float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f; \
+                    { const float4 xv0 = xm[x_off + 0u], xv1 = xm[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } } \
+                    { const float4 xv0 = xm[x_off + 2u], xv1 = xm[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } } \
+                    { const float4 xv0 = xm[x_off + 4u], xv1 = xm[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } } \
+                    { const float4 xv0 = xm[x_off + 6u], xv1 = xm[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } } \
+                    AG0 = fma(dg0, sg0, AG0); AU0 = fma(du0, su0, AU0); \
+                    if (has_r1) { AG1 = fma(dg1, sg1, AG1); AU1 = fma(du1, su1, AU1); } \
+                }
+                DEDUP_GU2R_H4L(true, m0, g0_0, u0_0, g1_0, u1_0);
+                DEDUP_GU2R_H4L(hs1,  m1, g0_1, u0_1, g1_1, u1_1);
+                DEDUP_GU2R_H4L(hs2,  m2, g0_2, u0_2, g1_2, u1_2);
+                DEDUP_GU2R_H4L(hs3,  m3, g0_3, u0_3, g1_3, u1_3);
+#undef DEDUP_GU2R_H4L
+            }
+        }
+#define DEDUP_GU2R_H4L_WR(COND, SL, AG0, AU0, AG1, AU1) \
+        if (COND) { \
+            const float fg0 = simd_reduce_sum_xor(AG0), fu0 = simd_reduce_sum_xor(AU0); \
+            const float fg1 = has_r1 ? simd_reduce_sum_xor(AG1) : 0.0f; \
+            const float fu1 = has_r1 ? simd_reduce_sum_xor(AU1) : 0.0f; \
+            if (simd_lane == 0u) { \
+                const ulong base = (ulong)(SL) * (ulong)p.moe_ff; \
+                act_out[base + r0] = fast_silu(fg0) * fu0; \
+                if (has_r1) act_out[base + r1] = fast_silu(fg1) * fu1; \
+            } \
+        }
+        DEDUP_GU2R_H4L_WR(true, sl0, g0_0, u0_0, g1_0, u1_0);
+        DEDUP_GU2R_H4L_WR(hs1,  sl1, g0_1, u0_1, g1_1, u1_1);
+        DEDUP_GU2R_H4L_WR(hs2,  sl2, g0_2, u0_2, g1_2, u1_2);
+        DEDUP_GU2R_H4L_WR(hs3,  sl3, g0_3, u0_3, g1_3, u1_3);
+#undef DEDUP_GU2R_H4L_WR
+    }
+}
+
+// Specialized M = 2 Deduplicated 2-row/SG HINT4L pre-rotated MoE gate + up + SiLU*up.
+// Indirectly dispatched with `(ceil(moe_ff / 8), n_uniq, 1)`, TG: (128, 1, 1).
+kernel void qwen4_moe_gate_up_silu_dedup_m2_h4l(
+    device const float* x_rot        [[buffer(0)]], // [2, D] pre-rotated
+    device const uint* unique_meta   [[buffer(1)]],
+    device const ulong* unique_masks [[buffer(2)]],
+    device const uchar* gate_w       [[buffer(3)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* gate_s       [[buffer(4)]], // [E, d_blocks, moe_ff]
+    device const uchar* up_w         [[buffer(5)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* up_s         [[buffer(6)]], // [E, d_blocks, moe_ff]
+    device float* act_out            [[buffer(7)]], // [2 * top_k, moe_ff]
+    constant MoeExpertParams& p      [[buffer(8)]],
+    uint2 tg_id                      [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint u = tg_id.y;
+    const uint n_uniq = unique_meta[0];
+    if (u >= n_uniq) return;
+
+    const uint r0 = tg_id.x * 8u + simd_id * 2u;
+    if (r0 >= p.moe_ff) return;
+    const bool has_r1 = (r0 + 1u < p.moe_ff);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint e = unique_meta[1u + u];
+    const ulong mask = unique_masks[u];
+    const uint sl0 = (uint)ctz(mask);
+    const ulong mask_rem = mask & (mask - 1ul);
+    const bool has_sl1 = (mask_rem != 0ul);
+    const uint sl1 = has_sl1 ? (uint)ctz(mask_rem) : sl0;
+
+    const uint m0 = fast_div_topk(sl0, p.top_k);
+    const uint m1 = fast_div_topk(sl1, p.top_k);
+
+    const ulong packed_d = (ulong)(p.d >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * packed_d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+    device const uint4* gw0 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* uw0 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r0 * packed_d);
+    device const uint4* gw1 = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)r1 * packed_d);
+    device const uint4* uw1 = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)r1 * packed_d);
+    device const float4* xm0 = reinterpret_cast<device const float4*>(x_rot + (ulong)m0 * (ulong)p.d);
+    device const float4* xm1 = reinterpret_cast<device const float4*>(x_rot + (ulong)m1 * (ulong)p.d);
+
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+
+    float g0_0 = 0.0f, u0_0 = 0.0f, g1_0 = 0.0f, u1_0 = 0.0f;
+    float g0_1 = 0.0f, u0_1 = 0.0f, g1_1 = 0.0f, u1_1 = 0.0f;
+
+    for (uint g = 0u; g < p.d_blocks; g += 4u) {
+        const uint bg = g + blk_q;
+        if (bg < p.d_blocks) {
+            const uint w_idx = (bg << 3) + lane_in_blk;
+            const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.moe_ff;
+            const uint4 wg0 = gw0[w_idx], wu0 = uw0[w_idx];
+            const float sg0 = gate_s[s_off + r0], su0 = up_s[s_off + r0];
+            const uint4 wg1 = has_r1 ? gw1[w_idx] : wg0;
+            const uint4 wu1 = has_r1 ? uw1[w_idx] : wu0;
+            const float sg1 = has_r1 ? gate_s[s_off + r1] : 0.0f;
+            const float su1 = has_r1 ? up_s[s_off + r1] : 0.0f;
+            const uint x_off = (bg << 6) + (lane_in_blk << 3);
+
+            {
+                float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+                { const float4 xv0 = xm0[x_off + 0u], xv1 = xm0[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } }
+                { const float4 xv0 = xm0[x_off + 2u], xv1 = xm0[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } }
+                { const float4 xv0 = xm0[x_off + 4u], xv1 = xm0[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } }
+                { const float4 xv0 = xm0[x_off + 6u], xv1 = xm0[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } }
+                g0_0 = fma(dg0, sg0, g0_0); u0_0 = fma(du0, su0, u0_0);
+                if (has_r1) { g1_0 = fma(dg1, sg1, g1_0); u1_0 = fma(du1, su1, u1_0); }
+            }
+            if (has_sl1) {
+                float dg0 = 0.0f, du0 = 0.0f, dg1 = 0.0f, du1 = 0.0f;
+                { const float4 xv0 = xm1[x_off + 0u], xv1 = xm1[x_off + 1u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.x); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.x); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.x); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.x); } }
+                { const float4 xv0 = xm1[x_off + 2u], xv1 = xm1[x_off + 3u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.y); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.y); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.y); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.y); } }
+                { const float4 xv0 = xm1[x_off + 4u], xv1 = xm1[x_off + 5u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.z); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.z); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.z); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.z); } }
+                { const float4 xv0 = xm1[x_off + 6u], xv1 = xm1[x_off + 7u]; dg0 += dot_f32x8_nf4_u32(xv0, xv1, wg0.w); du0 += dot_f32x8_nf4_u32(xv0, xv1, wu0.w); if (has_r1) { dg1 += dot_f32x8_nf4_u32(xv0, xv1, wg1.w); du1 += dot_f32x8_nf4_u32(xv0, xv1, wu1.w); } }
+                g0_1 = fma(dg0, sg0, g0_1); u0_1 = fma(du0, su0, u0_1);
+                if (has_r1) { g1_1 = fma(dg1, sg1, g1_1); u1_1 = fma(du1, su1, u1_1); }
+            }
+        }
+    }
+
+    {
+        const float fg0 = simd_reduce_sum_xor(g0_0), fu0 = simd_reduce_sum_xor(u0_0);
+        const float fg1 = has_r1 ? simd_reduce_sum_xor(g1_0) : 0.0f;
+        const float fu1 = has_r1 ? simd_reduce_sum_xor(u1_0) : 0.0f;
+        if (simd_lane == 0u) {
+            const ulong base = (ulong)sl0 * (ulong)p.moe_ff;
+            act_out[base + r0] = fast_silu(fg0) * fu0;
+            if (has_r1) act_out[base + r1] = fast_silu(fg1) * fu1;
+        }
+    }
+    if (has_sl1) {
+        const float fg0 = simd_reduce_sum_xor(g0_1), fu0 = simd_reduce_sum_xor(u0_1);
+        const float fg1 = has_r1 ? simd_reduce_sum_xor(g1_1) : 0.0f;
+        const float fu1 = has_r1 ? simd_reduce_sum_xor(u1_1) : 0.0f;
         if (simd_lane == 0u) {
             const ulong base = (ulong)sl1 * (ulong)p.moe_ff;
             act_out[base + r0] = fast_silu(fg0) * fu0;
@@ -8779,6 +9687,397 @@ kernel void qwen4_moe_down_inject_dedup_m2_h8_f16(
     }
 }
 
+// Specialized M = 3..4 Deduplicated 2-row/SG HINT4L (NF4_I8 B256) MoE down + HINT8-PC shared down + HC inject (FP16 activations).
+// Grid: (ceil(D / 8), 1, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_down_inject_dedup_m3to4_h4l_f16(
+    device const half* moe_act_rot   [[buffer(0)]], // [M * top_k, moe_ff] pre-rotated f16
+    device const uint* unique_meta   [[buffer(1)]],
+    device const ulong* unique_masks [[buffer(2)]],
+    device const float* topk_w       [[buffer(3)]],
+    device const uchar* down_w       [[buffer(4)]], // [E, D, moe_ff / 2] packed NF4
+    device const float* down_s       [[buffer(5)]], // [E, ff_blocks, D]
+    device const half* sh_act_rot    [[buffer(6)]], // [M, shared_ff] pre-rotated f16
+    device const float* sh_gate      [[buffer(7)]],
+    device const char* sh_down_w     [[buffer(8)]], // [D, shared_ff] HINT8-PC
+    device const float* sh_down_s    [[buffer(9)]], // [D] HINT8-PC per-channel
+    device const float* hc_inject    [[buffer(10)]],
+    device float* hyper              [[buffer(11)]],
+    constant MoeExpertParams& p      [[buffer(12)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint r0 = tg_id * 8u + simd_id * 2u;
+    if (r0 >= p.d) return;
+    const bool has_r1 = (r0 + 1u < p.d);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint M = p.m;
+    const uint hc_dim = p.hc_count * p.d;
+
+    float t0_0 = 0.0f, t0_1 = 0.0f, t0_2 = 0.0f, t0_3 = 0.0f;
+    float t1_0 = 0.0f, t1_1 = 0.0f, t1_2 = 0.0f, t1_3 = 0.0f;
+
+    // 1. Shared expert down (HINT8-PC per-channel)
+    {
+        const uint lane_in_blk = simd_lane & 15u;
+        const uint blk_half = simd_lane >> 4;
+        device const uint4* dw0 = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)r0 * (ulong)p.shared_ff);
+        device const uint4* dw1 = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)r1 * (ulong)p.shared_ff);
+        const float sc0 = sh_down_s[r0];
+        const float sc1 = has_r1 ? sh_down_s[r1] : 0.0f;
+        float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
+        float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
+        for (uint g = 0u; g < p.sh_ff_blocks; g += 2u) {
+            const uint bg = g + blk_half;
+            if (bg < p.sh_ff_blocks) {
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                const uint a_off = w_idx << 1;
+                const uint4 wv0 = dw0[w_idx];
+                const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+#define SHD_M34_H4L_F16(COND, MI, A0, A1) \
+                if (COND) { \
+                    device const uint4* am = reinterpret_cast<device const uint4*>(sh_act_rot + (ulong)(MI) * (ulong)p.shared_ff); \
+                    const uint4 x0 = am[a_off], x1 = am[a_off + 1u]; \
+                    A0 += dot_f16x16_u4(x0, x1, wv0); \
+                    if (has_r1) A1 += dot_f16x16_u4(x0, x1, wv1); \
+                }
+                SHD_M34_H4L_F16(true,   0u, s0_0, s1_0);
+                SHD_M34_H4L_F16(M > 1u, 1u, s0_1, s1_1);
+                SHD_M34_H4L_F16(M > 2u, 2u, s0_2, s1_2);
+                SHD_M34_H4L_F16(M > 3u, 3u, s0_3, s1_3);
+#undef SHD_M34_H4L_F16
+            }
+        }
+        const float sg0 = sh_gate[0]; t0_0 = (sg0 * sc0) * s0_0; t1_0 = (sg0 * sc1) * s1_0;
+        if (M > 1u) { const float sg1 = sh_gate[1]; t0_1 = (sg1 * sc0) * s0_1; t1_1 = (sg1 * sc1) * s1_1; }
+        if (M > 2u) { const float sg2 = sh_gate[2]; t0_2 = (sg2 * sc0) * s0_2; t1_2 = (sg2 * sc1) * s1_2; }
+        if (M > 3u) { const float sg3 = sh_gate[3]; t0_3 = (sg3 * sc0) * s0_3; t1_3 = (sg3 * sc1) * s1_3; }
+    }
+
+    // 2. Deduplicated routed experts (HINT4L NF4_I8 B256)
+    const uint n_uniq = unique_meta[0];
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+    const ulong packed_ff = (ulong)(p.moe_ff >> 1);
+
+#define ACC_PRED_M34_H4L(MI, V0, V1) \
+    { \
+        const float _v0 = (V0); \
+        t0_0 += ((MI) == 0u) ? _v0 : 0.0f; \
+        t0_1 += ((MI) == 1u) ? _v0 : 0.0f; \
+        t0_2 += ((MI) == 2u) ? _v0 : 0.0f; \
+        t0_3 += ((MI) == 3u) ? _v0 : 0.0f; \
+        if (has_r1) { \
+            const float _v1 = (V1); \
+            t1_0 += ((MI) == 0u) ? _v1 : 0.0f; \
+            t1_1 += ((MI) == 1u) ? _v1 : 0.0f; \
+            t1_2 += ((MI) == 2u) ? _v1 : 0.0f; \
+            t1_3 += ((MI) == 3u) ? _v1 : 0.0f; \
+        } \
+    }
+
+    for (uint u = 0u; u < n_uniq; ++u) {
+        const uint e = unique_meta[1u + u];
+        const ulong exp_w_base = (ulong)e * (ulong)p.d * packed_ff;
+        const ulong exp_s_base = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
+        device const uint4* dw0 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r0 * packed_ff);
+        device const uint4* dw1 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r1 * packed_ff);
+
+        for (uint g = 0u; g < p.ff_blocks; g += 4u) {
+            const uint bg = g + blk_q;
+            if (bg < p.ff_blocks) {
+                const uint w_idx = (bg << 3) + lane_in_blk;
+                const uint a_off = (bg << 5) + (lane_in_blk << 2);
+                const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.d;
+                const uint4 wv0 = dw0[w_idx];
+                const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+                const float sc0 = down_s[s_off + r0];
+                const float sc1 = has_r1 ? down_s[s_off + r1] : 0.0f;
+                ulong rem = unique_masks[u];
+                while (rem != 0ul) {
+                    const uint sl = (uint)ctz(rem);
+                    rem &= (rem - 1ul);
+                    const uint mi = fast_div_topk(sl, p.top_k);
+                    const float wt = topk_w[sl];
+                    device const uint4* am = reinterpret_cast<device const uint4*>(moe_act_rot + (ulong)sl * (ulong)p.moe_ff);
+                    const float d0 = dot_f16x32_nf4_u4(am, a_off, wv0);
+                    const float d1 = has_r1 ? dot_f16x32_nf4_u4(am, a_off, wv1) : 0.0f;
+                    ACC_PRED_M34_H4L(mi, (wt * sc0) * d0, (wt * sc1) * d1);
+                }
+            }
+        }
+    }
+#undef ACC_PRED_M34_H4L
+
+#define HC_INJ_M34_H4L(COND, MI, A0, A1) \
+    if (COND) { \
+        const float v0 = simd_reduce_sum_xor(A0); \
+        const float v1 = has_r1 ? simd_reduce_sum_xor(A1) : 0.0f; \
+        if (simd_lane == 0u) { \
+            const ulong m_off = (ulong)(MI) * (ulong)hc_dim; \
+            for (uint c = 0u; c < p.hc_count; ++c) { \
+                const float iv = hc_inject[(MI) * p.hc_count + c]; \
+                hyper[m_off + (ulong)c * (ulong)p.d + (ulong)r0] += iv * v0; \
+                if (has_r1) hyper[m_off + (ulong)c * (ulong)p.d + (ulong)r1] += iv * v1; \
+            } \
+        } \
+    }
+    HC_INJ_M34_H4L(true,   0u, t0_0, t1_0);
+    HC_INJ_M34_H4L(M > 1u, 1u, t0_1, t1_1);
+    HC_INJ_M34_H4L(M > 2u, 2u, t0_2, t1_2);
+    HC_INJ_M34_H4L(M > 3u, 3u, t0_3, t1_3);
+#undef HC_INJ_M34_H4L
+}
+
+// Generic M = 2..8 Deduplicated 1-row/SG HINT4L (NF4_I8 B256) MoE down + HINT8-PC shared down + HC inject (FP16 activations).
+// Grid: (ceil(D / 4), 1, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_down_inject_dedup_h4l_f16(
+    device const half* moe_act_rot   [[buffer(0)]], // [M * top_k, moe_ff] pre-rotated f16
+    device const uint* unique_meta   [[buffer(1)]],
+    device const ulong* unique_masks [[buffer(2)]],
+    device const float* topk_w       [[buffer(3)]],
+    device const uchar* down_w       [[buffer(4)]], // [E, D, moe_ff / 2] packed NF4
+    device const float* down_s       [[buffer(5)]], // [E, ff_blocks, D]
+    device const half* sh_act_rot    [[buffer(6)]], // [M, shared_ff] pre-rotated f16
+    device const float* sh_gate      [[buffer(7)]],
+    device const char* sh_down_w     [[buffer(8)]], // [D, shared_ff] HINT8-PC
+    device const float* sh_down_s    [[buffer(9)]], // [D] HINT8-PC per-channel
+    device const float* hc_inject    [[buffer(10)]],
+    device float* hyper              [[buffer(11)]],
+    constant MoeExpertParams& p      [[buffer(12)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tg_id * 4u + simd_id;
+    if (row >= p.d) return;
+
+    const uint M = p.m;
+    const uint hc_dim = p.hc_count * p.d;
+
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
+
+    // 1. Shared expert down (HINT8-PC per-channel)
+    {
+        const uint lane_in_blk = simd_lane & 15u;
+        const uint blk_half = simd_lane >> 4;
+        device const uint4* dw = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)row * (ulong)p.shared_ff);
+        const float sc = sh_down_s[row];
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (uint g = 0u; g < p.sh_ff_blocks; g += 2u) {
+            const uint bg = g + blk_half;
+            if (bg < p.sh_ff_blocks) {
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                const uint a_off = w_idx << 1;
+                const uint4 wv = dw[w_idx];
+#define SHD_H4L_F16_M8(COND, MI, ACC) \
+                if (COND) { \
+                    device const uint4* am = reinterpret_cast<device const uint4*>(sh_act_rot + (ulong)(MI) * (ulong)p.shared_ff); \
+                    ACC += dot_f16x16_u4(am[a_off], am[a_off + 1u], wv); \
+                }
+                SHD_H4L_F16_M8(true,   0u, s0); SHD_H4L_F16_M8(M > 1u, 1u, s1); SHD_H4L_F16_M8(M > 2u, 2u, s2); SHD_H4L_F16_M8(M > 3u, 3u, s3);
+                SHD_H4L_F16_M8(M > 4u, 4u, s4); SHD_H4L_F16_M8(M > 5u, 5u, s5); SHD_H4L_F16_M8(M > 6u, 6u, s6); SHD_H4L_F16_M8(M > 7u, 7u, s7);
+#undef SHD_H4L_F16_M8
+            }
+        }
+        t0 = (sh_gate[0] * sc) * s0;
+        if (M > 1u) t1 = (sh_gate[1] * sc) * s1;
+        if (M > 2u) t2 = (sh_gate[2] * sc) * s2;
+        if (M > 3u) t3 = (sh_gate[3] * sc) * s3;
+        if (M > 4u) t4 = (sh_gate[4] * sc) * s4;
+        if (M > 5u) t5 = (sh_gate[5] * sc) * s5;
+        if (M > 6u) t6 = (sh_gate[6] * sc) * s6;
+        if (M > 7u) t7 = (sh_gate[7] * sc) * s7;
+    }
+
+    // 2. Deduplicated routed experts (HINT4L NF4_I8 B256)
+    const uint n_uniq = unique_meta[0];
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+    const ulong packed_ff = (ulong)(p.moe_ff >> 1);
+
+#define ACC_PRED_H4L_F16(MI, VAL) \
+    { \
+        const float _v = (VAL); \
+        t0 += ((MI) == 0u) ? _v : 0.0f; \
+        t1 += ((MI) == 1u) ? _v : 0.0f; \
+        t2 += ((MI) == 2u) ? _v : 0.0f; \
+        t3 += ((MI) == 3u) ? _v : 0.0f; \
+        t4 += ((MI) == 4u) ? _v : 0.0f; \
+        t5 += ((MI) == 5u) ? _v : 0.0f; \
+        t6 += ((MI) == 6u) ? _v : 0.0f; \
+        t7 += ((MI) == 7u) ? _v : 0.0f; \
+    }
+
+    for (uint u = 0u; u < n_uniq; ++u) {
+        const uint e = unique_meta[1u + u];
+        const ulong exp_w_base = (ulong)e * (ulong)p.d * packed_ff;
+        const ulong exp_s_base = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
+        device const uint4* dw = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)row * packed_ff);
+
+        for (uint g = 0u; g < p.ff_blocks; g += 4u) {
+            const uint bg = g + blk_q;
+            if (bg < p.ff_blocks) {
+                const uint w_idx = (bg << 3) + lane_in_blk;
+                const uint a_off = (bg << 5) + (lane_in_blk << 2);
+                const uint4 wv = dw[w_idx];
+                const float sc = down_s[exp_s_base + (ulong)bg * (ulong)p.d + (ulong)row];
+                ulong rem = unique_masks[u];
+                while (rem != 0ul) {
+                    const uint sl = (uint)ctz(rem);
+                    rem &= (rem - 1ul);
+                    const uint mi = fast_div_topk(sl, p.top_k);
+                    const float wt = topk_w[sl];
+                    device const uint4* am = reinterpret_cast<device const uint4*>(moe_act_rot + (ulong)sl * (ulong)p.moe_ff);
+                    ACC_PRED_H4L_F16(mi, (wt * sc) * dot_f16x32_nf4_u4(am, a_off, wv));
+                }
+            }
+        }
+    }
+#undef ACC_PRED_H4L_F16
+
+#define HC_INJ_H4L_F16(COND, MI, ACC) \
+    if (COND) { \
+        const float val = simd_reduce_sum_xor(ACC); \
+        if (simd_lane == 0u) { \
+            const ulong m_off = (ulong)(MI) * (ulong)hc_dim; \
+            for (uint c = 0u; c < p.hc_count; ++c) { \
+                hyper[m_off + (ulong)c * (ulong)p.d + (ulong)row] += hc_inject[(MI) * p.hc_count + c] * val; \
+            } \
+        } \
+    }
+    HC_INJ_H4L_F16(true,   0u, t0); HC_INJ_H4L_F16(M > 1u, 1u, t1); HC_INJ_H4L_F16(M > 2u, 2u, t2); HC_INJ_H4L_F16(M > 3u, 3u, t3);
+    HC_INJ_H4L_F16(M > 4u, 4u, t4); HC_INJ_H4L_F16(M > 5u, 5u, t5); HC_INJ_H4L_F16(M > 6u, 6u, t6); HC_INJ_H4L_F16(M > 7u, 7u, t7);
+#undef HC_INJ_H4L_F16
+}
+
+// Specialized M = 2 Deduplicated 2-row/SG HINT4L (NF4_I8 B256) MoE down + HINT8-PC shared down + HC inject (FP16 activations).
+// Grid: (ceil(D / 8), 1, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_down_inject_dedup_m2_h4l_f16(
+    device const half* moe_act_rot   [[buffer(0)]], // [2 * top_k, moe_ff] pre-rotated f16
+    device const uint* unique_meta   [[buffer(1)]],
+    device const ulong* unique_masks [[buffer(2)]],
+    device const float* topk_w       [[buffer(3)]],
+    device const uchar* down_w       [[buffer(4)]], // [E, D, moe_ff / 2] packed NF4
+    device const float* down_s       [[buffer(5)]], // [E, ff_blocks, D]
+    device const half* sh_act_rot    [[buffer(6)]], // [2, shared_ff] pre-rotated f16
+    device const float* sh_gate      [[buffer(7)]],
+    device const char* sh_down_w     [[buffer(8)]], // [D, shared_ff] HINT8-PC
+    device const float* sh_down_s    [[buffer(9)]], // [D] HINT8-PC per-channel
+    device const float* hc_inject    [[buffer(10)]],
+    device float* hyper              [[buffer(11)]],
+    constant MoeExpertParams& p      [[buffer(12)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint simd_lane                   [[thread_index_in_simdgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]])
+{
+    const uint r0 = tg_id * 8u + simd_id * 2u;
+    if (r0 >= p.d) return;
+    const bool has_r1 = (r0 + 1u < p.d);
+    const uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    const uint hc_dim = p.hc_count * p.d;
+    float t0_0 = 0.0f, t0_1 = 0.0f;
+    float t1_0 = 0.0f, t1_1 = 0.0f;
+
+    // 1. Shared expert down (HINT8-PC per-channel)
+    {
+        const uint lane_in_blk = simd_lane & 15u;
+        const uint blk_half = simd_lane >> 4;
+        device const uint4* dw0 = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)r0 * (ulong)p.shared_ff);
+        device const uint4* dw1 = reinterpret_cast<device const uint4*>(sh_down_w + (ulong)r1 * (ulong)p.shared_ff);
+        device const uint4* am0 = reinterpret_cast<device const uint4*>(sh_act_rot);
+        device const uint4* am1 = reinterpret_cast<device const uint4*>(sh_act_rot + (ulong)p.shared_ff);
+        const float sc0 = sh_down_s[r0];
+        const float sc1 = has_r1 ? sh_down_s[r1] : 0.0f;
+        float s0_0 = 0.0f, s0_1 = 0.0f;
+        float s1_0 = 0.0f, s1_1 = 0.0f;
+        for (uint g = 0u; g < p.sh_ff_blocks; g += 2u) {
+            const uint bg = g + blk_half;
+            if (bg < p.sh_ff_blocks) {
+                const uint w_idx = (bg << 4) + lane_in_blk;
+                const uint a_off = w_idx << 1;
+                const uint4 wv0 = dw0[w_idx];
+                const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+                {
+                    const uint4 x0 = am0[a_off], x1 = am0[a_off + 1u];
+                    s0_0 += dot_f16x16_u4(x0, x1, wv0);
+                    if (has_r1) s1_0 += dot_f16x16_u4(x0, x1, wv1);
+                }
+                {
+                    const uint4 x0 = am1[a_off], x1 = am1[a_off + 1u];
+                    s0_1 += dot_f16x16_u4(x0, x1, wv0);
+                    if (has_r1) s1_1 += dot_f16x16_u4(x0, x1, wv1);
+                }
+            }
+        }
+        const float sg0 = sh_gate[0], sg1 = sh_gate[1];
+        t0_0 = (sg0 * sc0) * s0_0; t1_0 = (sg0 * sc1) * s1_0;
+        t0_1 = (sg1 * sc0) * s0_1; t1_1 = (sg1 * sc1) * s1_1;
+    }
+
+    // 2. Deduplicated routed experts (HINT4L NF4_I8 B256)
+    const uint n_uniq = unique_meta[0];
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+    const ulong packed_ff = (ulong)(p.moe_ff >> 1);
+
+    for (uint u = 0u; u < n_uniq; ++u) {
+        const uint e = unique_meta[1u + u];
+        const ulong exp_w_base = (ulong)e * (ulong)p.d * packed_ff;
+        const ulong exp_s_base = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
+        device const uint4* dw0 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r0 * packed_ff);
+        device const uint4* dw1 = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)r1 * packed_ff);
+
+        for (uint g = 0u; g < p.ff_blocks; g += 4u) {
+            const uint bg = g + blk_q;
+            if (bg < p.ff_blocks) {
+                const uint w_idx = (bg << 3) + lane_in_blk;
+                const uint a_off = (bg << 5) + (lane_in_blk << 2);
+                const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.d;
+                const uint4 wv0 = dw0[w_idx];
+                const uint4 wv1 = has_r1 ? dw1[w_idx] : wv0;
+                const float sc0 = down_s[s_off + r0];
+                const float sc1 = has_r1 ? down_s[s_off + r1] : 0.0f;
+                ulong rem = unique_masks[u];
+                while (rem != 0ul) {
+                    const uint sl = (uint)ctz(rem);
+                    rem &= (rem - 1ul);
+                    const uint mi = fast_div_topk(sl, p.top_k);
+                    const float wt = topk_w[sl];
+                    device const uint4* am = reinterpret_cast<device const uint4*>(moe_act_rot + (ulong)sl * (ulong)p.moe_ff);
+                    const float v0 = (wt * sc0) * dot_f16x32_nf4_u4(am, a_off, wv0);
+                    t0_0 += (mi == 0u) ? v0 : 0.0f;
+                    t0_1 += (mi != 0u) ? v0 : 0.0f;
+                    if (has_r1) {
+                        const float v1 = (wt * sc1) * dot_f16x32_nf4_u4(am, a_off, wv1);
+                        t1_0 += (mi == 0u) ? v1 : 0.0f;
+                        t1_1 += (mi != 0u) ? v1 : 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    const float v0_0 = simd_reduce_sum_xor(t0_0), v1_0 = has_r1 ? simd_reduce_sum_xor(t1_0) : 0.0f;
+    const float v0_1 = simd_reduce_sum_xor(t0_1), v1_1 = has_r1 ? simd_reduce_sum_xor(t1_1) : 0.0f;
+    if (simd_lane == 0u) {
+        for (uint c = 0u; c < p.hc_count; ++c) {
+            const float iv0 = hc_inject[c];
+            const float iv1 = hc_inject[p.hc_count + c];
+            hyper[(ulong)c * (ulong)p.d + (ulong)r0] += iv0 * v0_0;
+            hyper[(ulong)hc_dim + (ulong)c * (ulong)p.d + (ulong)r0] += iv1 * v0_1;
+            if (has_r1) {
+                hyper[(ulong)c * (ulong)p.d + (ulong)r1] += iv0 * v1_0;
+                hyper[(ulong)hc_dim + (ulong)c * (ulong)p.d + (ulong)r1] += iv1 * v1_1;
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 5b. Batched Prefill Grouped MoE — Native W8A8 INT8 NAX (Zero TG Memory / Zero Barriers!)
 // ============================================================================
@@ -9474,6 +10773,383 @@ kernel void qwen4_moe_grouped_down_h8(
             }
         }
         const float val = simd_reduce_sum_xor(acc) * sc;
+        if (simd_lane == 0u) sorted_down[(ulong)pos * (ulong)p.d + (ulong)row] = half(val);
+    }
+}
+
+#if QWEN4_HAS_MPP_NAX
+// Unpacks a 32x128 (`SG_N x SUB_K`) NF4 tile for one SIMDgroup into its private `b_tile[32][128]` slice.
+// 32 lanes = 8 rows x 4 `uint4` chunks (64 consecutive packed bytes/row -> 128 unpacked int8s/row).
+static inline void unpack_sg_nf4_32x128(
+    device const uchar* w_packed,
+    ulong exp_w_off,
+    uint block_n,
+    uint n_limit,
+    uint packed_k,
+    uint k_start,
+    uint simd_lane,
+    threadgroup int8_t (&b_tile)[32][128])
+{
+    const uint r_local = simd_lane >> 2;
+    const uint c_chunk = simd_lane & 3u;
+    const ulong k_byte = (ulong)(k_start >> 1) + (ulong)(c_chunk * 16u);
+    #pragma clang loop unroll(full)
+    for (uint r_base = 0u; r_base < 32u; r_base += 8u) {
+        const uint r = r_base + r_local;
+        const uint gr = block_n + r;
+        const uint4 w4 = (gr < n_limit)
+            ? *reinterpret_cast<device const uint4*>(w_packed + exp_w_off + (ulong)gr * (ulong)packed_k + k_byte)
+            : uint4(0u);
+        unpack_nf4_u4_to_tg_i8(w4, &b_tile[r][c_chunk * 32u]);
+    }
+}
+
+// HINT4L (NF4_I8 B256) W4A8 NAX Grouped MoE Gate + Up + SiLU*Up (per-row `sorted_x_scales`, indirect dispatch slot 1).
+// Grid: (ceil(moe_ff / 128), num_tiles, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_grouped_gate_up_silu_w4a8_nax(
+    device const int8_t* sorted_x_i8    [[buffer(0)]], // [M * top_k + 32, D]
+    device const float* sorted_x_scales [[buffer(1)]], // [M * top_k] per-row
+    device const uint* exp_offsets      [[buffer(2)]], // [E + 2] (exp_offsets[E+1] = num_tiles)
+    device const uint2* worklist        [[buffer(3)]], // [num_tiles] (e, pos)
+    device const uchar* gate_w          [[buffer(4)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* gate_s          [[buffer(5)]], // [E, d_blocks, moe_ff]
+    device const uchar* up_w            [[buffer(6)]], // [E, moe_ff, D / 2] packed NF4
+    device const float* up_s            [[buffer(7)]], // [E, d_blocks, moe_ff]
+    device float* sorted_act            [[buffer(8)]], // [M * top_k, moe_ff]
+    constant MoeExpertParams& p         [[buffer(9)]],
+    uint2 tg_id                         [[threadgroup_position_in_grid]],
+    uint simd_lane                      [[thread_index_in_simdgroup]],
+    uint simd_id                        [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int SG_M = 32;
+    constexpr int SG_N = 32;
+    constexpr int SUB_K = 128;
+    constexpr uint16_t MAX_COOP_CAP = 32u;
+
+    const uint tile_idx = tg_id.y;
+    if (tile_idx >= exp_offsets[p.num_experts + 1u]) return;
+    const uint block_n = tg_id.x * 128u + simd_id * 32u;
+    if (block_n >= p.moe_ff) return;
+
+    threadgroup int8_t b_tile[4][32][128];
+
+    const uint2 item = worklist[tile_idx];
+    const uint e = item.x;
+    const uint pos = item.y;
+    const uint end = exp_offsets[e + 1u];
+    const uint cnt = min(32u, end - pos);
+
+    const uint total_pairs = p.m * p.top_k;
+    const int K = (int)p.d;
+    const uint packed_k = p.d >> 1;
+    const ulong exp_w_off = (ulong)e * (ulong)p.moe_ff * (ulong)packed_k;
+    const ulong exp_s_off = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, SUB_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, SUB_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+    mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(sorted_x_i8), dextents<int32_t, 2>(K, (int)(total_pairs + 32u)));
+    auto tB = tensor<threadgroup int8_t, extents<int32_t, SUB_K, SG_N>, tensor_inline>(
+        &b_tile[simd_id][0][0], extents<int32_t, SUB_K, SG_N>());
+
+    auto sA0 = tA.template slice<SUB_K, SG_M>(0, 0);
+    auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(tB), int32_t>();
+    const uint16_t cap = min(cT.get_capacity(), MAX_COOP_CAP);
+
+    const float xs_lane = (simd_lane < cnt) ? sorted_x_scales[pos + simd_lane] : 0.0f;
+
+    float acc_g[MAX_COOP_CAP];
+    float acc_u[MAX_COOP_CAP];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < MAX_COOP_CAP; ++i) {
+        acc_g[i] = 0.0f;
+        acc_u[i] = 0.0f;
+    }
+
+    for (uint g = 0u; g < p.d_blocks; ++g) {
+        const ulong ws_base = exp_s_off + (ulong)g * (ulong)p.moe_ff + (ulong)block_n;
+        const float wsg_lane = gate_s[ws_base + simd_lane];
+        const float wsu_lane = up_s[ws_base + simd_lane];
+
+        const uint k0 = g * 256u;
+        const uint k1 = k0 + 128u;
+        auto sAk0 = tA.template slice<SUB_K, SG_M>((int)k0, (int)pos);
+        auto sAk1 = tA.template slice<SUB_K, SG_M>((int)k1, (int)pos);
+
+        unpack_sg_nf4_32x128(gate_w, exp_w_off, block_n, p.moe_ff, packed_k, k0, simd_lane, b_tile[simd_id]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        op_mul.run(sAk0, tB, cT);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        unpack_sg_nf4_32x128(gate_w, exp_w_off, block_n, p.moe_ff, packed_k, k1, simd_lane, b_tile[simd_id]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        op_acc.run(sAk1, tB, cT);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            const bool valid = cT.is_valid_element(i);
+            auto idx = cT.get_multidimensional_index(i);
+            const ushort r = valid ? (ushort)idx[1] : 0u;
+            const ushort c = valid ? (ushort)idx[0] : 0u;
+            const float xs_v  = simd_shuffle(xs_lane, r);
+            const float wsg_v = simd_shuffle(wsg_lane, c);
+            if (valid) acc_g[i] = fma(float(cT[i]), xs_v * wsg_v, acc_g[i]);
+        }
+
+        unpack_sg_nf4_32x128(up_w, exp_w_off, block_n, p.moe_ff, packed_k, k0, simd_lane, b_tile[simd_id]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        op_mul.run(sAk0, tB, cT);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        unpack_sg_nf4_32x128(up_w, exp_w_off, block_n, p.moe_ff, packed_k, k1, simd_lane, b_tile[simd_id]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        op_acc.run(sAk1, tB, cT);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            const bool valid = cT.is_valid_element(i);
+            auto idx = cT.get_multidimensional_index(i);
+            const ushort r = valid ? (ushort)idx[1] : 0u;
+            const ushort c = valid ? (ushort)idx[0] : 0u;
+            const float xs_v  = simd_shuffle(xs_lane, r);
+            const float wsu_v = simd_shuffle(wsu_lane, c);
+            if (valid) acc_u[i] = fma(float(cT[i]), xs_v * wsu_v, acc_u[i]);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            const uint r = (uint)idx[1];
+            const uint c = (uint)idx[0];
+            if (r < cnt && block_n + c < p.moe_ff) {
+                sorted_act[(ulong)(pos + r) * (ulong)p.moe_ff + (ulong)(block_n + c)] = fast_silu(acc_g[i]) * acc_u[i];
+            }
+        }
+    }
+}
+
+// HINT4L (NF4_I8 B256) W4A8 NAX Grouped MoE Down Projection (per-row `sorted_act_scales`, indirect dispatch slot 2: 256 cols/TG).
+// Grid: (ceil(D / 256), num_tiles, 1), TG: (128, 1, 1).
+kernel void qwen4_moe_grouped_down_w4a8_nax(
+    device const int8_t* sorted_act_i8     [[buffer(0)]], // [M * top_k + 32, moe_ff]
+    device const float* sorted_act_scales  [[buffer(1)]], // [M * top_k] per-row
+    device const uint* exp_offsets         [[buffer(2)]], // [E + 2]
+    device const uint2* worklist           [[buffer(3)]], // [num_tiles]
+    device const uchar* down_w             [[buffer(4)]], // [E, D, moe_ff / 2] packed NF4
+    device const float* down_s             [[buffer(5)]], // [E, ff_blocks, D]
+    device half* sorted_down               [[buffer(6)]], // [M * top_k, D] FP16
+    constant MoeExpertParams& p            [[buffer(7)]],
+    uint2 tg_id                            [[threadgroup_position_in_grid]],
+    uint simd_lane                         [[thread_index_in_simdgroup]],
+    uint simd_id                           [[simdgroup_index_in_threadgroup]])
+{
+    constexpr int SG_M = 32;
+    constexpr int SG_N = 32;
+    constexpr int SUB_K = 128;
+    constexpr uint16_t MAX_COOP_CAP = 32u;
+
+    const uint tile_idx = tg_id.y;
+    if (tile_idx >= exp_offsets[p.num_experts + 1u]) return;
+    if (tg_id.x * 256u >= p.d) return;
+
+    threadgroup int8_t b_tile[4][32][128];
+
+    const uint2 item = worklist[tile_idx];
+    const uint e = item.x;
+    const uint pos = item.y;
+    const uint end = exp_offsets[e + 1u];
+    const uint cnt = min(32u, end - pos);
+
+    const uint total_pairs = p.m * p.top_k;
+    const int K = (int)p.moe_ff;
+    const uint packed_k = p.moe_ff >> 1;
+    const ulong exp_w_off = (ulong)e * (ulong)p.d * (ulong)packed_k;
+    const ulong exp_s_off = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
+
+    constexpr auto desc_mul = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, SUB_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        SG_M, SG_N, SUB_K, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc_mul, execution_simdgroup> op_mul;
+    mpp::tensor_ops::matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(sorted_act_i8), dextents<int32_t, 2>(K, (int)(total_pairs + 32u)));
+    auto tB = tensor<threadgroup int8_t, extents<int32_t, SUB_K, SG_N>, tensor_inline>(
+        &b_tile[simd_id][0][0], extents<int32_t, SUB_K, SG_N>());
+
+    auto sA0 = tA.template slice<SUB_K, SG_M>(0, 0);
+    auto cT = op_mul.template get_destination_cooperative_tensor<decltype(sA0), decltype(tB), int32_t>();
+    const uint16_t cap = min(cT.get_capacity(), MAX_COOP_CAP);
+
+    const float xs_lane = (simd_lane < cnt) ? sorted_act_scales[pos + simd_lane] : 0.0f;
+
+    for (uint sub_n = 0u; sub_n < 2u; ++sub_n) {
+        const uint block_n = tg_id.x * 256u + simd_id * 64u + sub_n * 32u;
+        if (block_n >= p.d) break;
+
+        float acc[MAX_COOP_CAP];
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < MAX_COOP_CAP; ++i) acc[i] = 0.0f;
+
+        for (uint g = 0u; g < p.ff_blocks; ++g) {
+            const float ws_lane = (block_n + simd_lane < p.d)
+                ? down_s[exp_s_off + (ulong)g * (ulong)p.d + (ulong)(block_n + simd_lane)]
+                : 0.0f;
+
+            const uint k0 = g * 256u;
+            const uint k1 = k0 + 128u;
+            auto sAk0 = tA.template slice<SUB_K, SG_M>((int)k0, (int)pos);
+            auto sAk1 = tA.template slice<SUB_K, SG_M>((int)k1, (int)pos);
+
+            unpack_sg_nf4_32x128(down_w, exp_w_off, block_n, p.d, packed_k, k0, simd_lane, b_tile[simd_id]);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            op_mul.run(sAk0, tB, cT);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            unpack_sg_nf4_32x128(down_w, exp_w_off, block_n, p.d, packed_k, k1, simd_lane, b_tile[simd_id]);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            op_acc.run(sAk1, tB, cT);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cap; ++i) {
+                const bool valid = cT.is_valid_element(i);
+                auto idx = cT.get_multidimensional_index(i);
+                const ushort r = valid ? (ushort)idx[1] : 0u;
+                const ushort c = valid ? (ushort)idx[0] : 0u;
+                const float xs_v = simd_shuffle(xs_lane, r);
+                const float ws_v = simd_shuffle(ws_lane, c);
+                if (valid) acc[i] = fma(float(cT[i]), xs_v * ws_v, acc[i]);
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const uint r = (uint)idx[1];
+                const uint c = (uint)idx[0];
+                if (r < cnt && block_n + c < p.d) {
+                    sorted_down[(ulong)(pos + r) * (ulong)p.d + (ulong)(block_n + c)] = half(acc[i]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+// Baseline non-NAX Grouped MoE HINT4L gate+up+SiLU*up (for Apple7..Apple9 fallback).
+kernel void qwen4_moe_grouped_gate_up_silu_h4l(
+    device const float* x_rot       [[buffer(0)]],
+    device const uint* exp_offsets  [[buffer(1)]],
+    device const uint* sorted_slots [[buffer(2)]],
+    device const uchar* gate_w      [[buffer(3)]],
+    device const float* gate_s      [[buffer(4)]],
+    device const uchar* up_w        [[buffer(5)]],
+    device const float* up_s        [[buffer(6)]],
+    device float* sorted_act        [[buffer(7)]],
+    constant MoeExpertParams& p     [[buffer(8)]],
+    uint2 tg_id                     [[threadgroup_position_in_grid]],
+    uint simd_lane                  [[thread_index_in_simdgroup]],
+    uint simd_id                    [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tg_id.x * 4u + simd_id;
+    const uint e = tg_id.y;
+    if (row >= p.moe_ff || e >= p.num_experts) return;
+
+    const uint start = exp_offsets[e];
+    const uint end = exp_offsets[e + 1u];
+    if (start >= end) return;
+
+    const ulong packed_d = (ulong)(p.d >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.moe_ff * packed_d;
+    const ulong exp_s_base = (ulong)e * (ulong)p.d_blocks * (ulong)p.moe_ff;
+    device const uint4* gw = reinterpret_cast<device const uint4*>(gate_w + exp_w_base + (ulong)row * packed_d);
+    device const uint4* uw = reinterpret_cast<device const uint4*>(up_w   + exp_w_base + (ulong)row * packed_d);
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+
+    for (uint pos = start; pos < end; ++pos) {
+        const uint tok = sorted_slots[pos] / p.top_k;
+        device const float4* xm = reinterpret_cast<device const float4*>(x_rot + (ulong)tok * (ulong)p.d);
+        float ag = 0.0f, au = 0.0f;
+        for (uint g = 0u; g < p.d_blocks; g += 4u) {
+            const uint bg = g + blk_q;
+            if (bg < p.d_blocks) {
+                const uint w_idx = (bg << 3) + lane_in_blk;
+                const uint x_off = (bg << 6) + (lane_in_blk << 3);
+                const ulong s_off = exp_s_base + (ulong)bg * (ulong)p.moe_ff + (ulong)row;
+                const uint4 wg = gw[w_idx];
+                const uint4 wu = uw[w_idx];
+                float dg = 0.0f, du = 0.0f;
+                { const float4 xv0 = xm[x_off + 0u], xv1 = xm[x_off + 1u]; dg += dot_f32x8_nf4_u32(xv0, xv1, wg.x); du += dot_f32x8_nf4_u32(xv0, xv1, wu.x); }
+                { const float4 xv0 = xm[x_off + 2u], xv1 = xm[x_off + 3u]; dg += dot_f32x8_nf4_u32(xv0, xv1, wg.y); du += dot_f32x8_nf4_u32(xv0, xv1, wu.y); }
+                { const float4 xv0 = xm[x_off + 4u], xv1 = xm[x_off + 5u]; dg += dot_f32x8_nf4_u32(xv0, xv1, wg.z); du += dot_f32x8_nf4_u32(xv0, xv1, wu.z); }
+                { const float4 xv0 = xm[x_off + 6u], xv1 = xm[x_off + 7u]; dg += dot_f32x8_nf4_u32(xv0, xv1, wg.w); du += dot_f32x8_nf4_u32(xv0, xv1, wu.w); }
+                ag = fma(dg, gate_s[s_off], ag);
+                au = fma(du, up_s[s_off], au);
+            }
+        }
+        const float fg = simd_reduce_sum_xor(ag);
+        const float fu = simd_reduce_sum_xor(au);
+        if (simd_lane == 0u) sorted_act[(ulong)pos * (ulong)p.moe_ff + (ulong)row] = fast_silu(fg) * fu;
+    }
+}
+
+// Baseline non-NAX Grouped MoE HINT4L down projection (writes FP16 `sorted_down`).
+kernel void qwen4_moe_grouped_down_h4l(
+    device const float* sorted_act_rot [[buffer(0)]],
+    device const uint* exp_offsets     [[buffer(1)]],
+    device const uchar* down_w         [[buffer(2)]],
+    device const float* down_s         [[buffer(3)]],
+    device half* sorted_down           [[buffer(4)]],
+    constant MoeExpertParams& p        [[buffer(5)]],
+    uint2 tg_id                        [[threadgroup_position_in_grid]],
+    uint simd_lane                     [[thread_index_in_simdgroup]],
+    uint simd_id                       [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tg_id.x * 4u + simd_id;
+    const uint e = tg_id.y;
+    if (row >= p.d || e >= p.num_experts) return;
+
+    const uint start = exp_offsets[e];
+    const uint end = exp_offsets[e + 1u];
+    if (start >= end) return;
+
+    const ulong packed_ff = (ulong)(p.moe_ff >> 1);
+    const ulong exp_w_base = (ulong)e * (ulong)p.d * packed_ff;
+    const ulong exp_s_base = (ulong)e * (ulong)p.ff_blocks * (ulong)p.d;
+    device const uint4* dw = reinterpret_cast<device const uint4*>(down_w + exp_w_base + (ulong)row * packed_ff);
+    const uint lane_in_blk = simd_lane & 7u;
+    const uint blk_q = simd_lane >> 3;
+
+    for (uint pos = start; pos < end; ++pos) {
+        device const float4* am = reinterpret_cast<device const float4*>(sorted_act_rot + (ulong)pos * (ulong)p.moe_ff);
+        float acc = 0.0f;
+        for (uint g = 0u; g < p.ff_blocks; g += 4u) {
+            const uint bg = g + blk_q;
+            if (bg < p.ff_blocks) {
+                const uint w_idx = (bg << 3) + lane_in_blk;
+                const uint x_off = (bg << 6) + (lane_in_blk << 3);
+                acc = fma(dot_f32x32_nf4_u4(am, x_off, dw[w_idx]),
+                          down_s[exp_s_base + (ulong)bg * (ulong)p.d + (ulong)row], acc);
+            }
+        }
+        const float val = simd_reduce_sum_xor(acc);
         if (simd_lane == 0u) sorted_down[(ulong)pos * (ulong)p.d + (ulong)row] = half(val);
     }
 }

@@ -7726,22 +7726,41 @@ pub const Qwen4MetalSession = struct {
 
             if (cfg.num_experts <= 256 and cfg.num_experts_per_tok <= 32) {
                 // Wave 2: 512-TG Fused TopK+Routed Gate/Up/SiLU || 64-TG Shared SwiGLU (576 TGs concurrent, kills 40 barriers!)
-                try self.qwen4_kernels.encodeMoeTopkGateUpSiluH8(
-                    enc,
-                    BufferSlice.whole(&self.x_rot_buf),
-                    BufferSlice.whole(&self.moe_router_logits),
-                    BufferSlice.whole(&self.moe_topk_idx),
-                    BufferSlice.whole(&self.moe_topk_w),
-                    mw.experts_gate.weightsSlice(),
-                    mw.experts_gate.scalesSlice(),
-                    mw.experts_up.weightsSlice(),
-                    mw.experts_up.scalesSlice(),
-                    BufferSlice.whole(&self.moe_act),
-                    d,
-                    cfg.moe_intermediate_size,
-                    cfg.num_experts_per_tok,
-                    cfg.num_experts,
-                );
+                if (mw.is_hint4l) {
+                    try self.qwen4_kernels.encodeMoeTopkGateUpSiluH4l(
+                        enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        BufferSlice.whole(&self.moe_router_logits),
+                        BufferSlice.whole(&self.moe_topk_idx),
+                        BufferSlice.whole(&self.moe_topk_w),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        d,
+                        cfg.moe_intermediate_size,
+                        cfg.num_experts_per_tok,
+                        cfg.num_experts,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeMoeTopkGateUpSiluH8(
+                        enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        BufferSlice.whole(&self.moe_router_logits),
+                        BufferSlice.whole(&self.moe_topk_idx),
+                        BufferSlice.whole(&self.moe_topk_w),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        d,
+                        cfg.moe_intermediate_size,
+                        cfg.num_experts_per_tok,
+                        cfg.num_experts,
+                    );
+                }
                 try self.qwen4_kernels.encodeSharedSwiGluSmallMH8(
                     enc,
                     BufferSlice.whole(&self.x_rot_buf),
@@ -7800,21 +7819,39 @@ pub const Qwen4MetalSession = struct {
                 );
                 enc.memoryBarrier();
 
-                try self.qwen4_kernels.encodeMoeGateUpSiluH8(
-                    enc,
-                    BufferSlice.whole(&self.x_rot_buf),
-                    BufferSlice.whole(&self.moe_topk_idx),
-                    mw.experts_gate.weightsSlice(),
-                    mw.experts_gate.scalesSlice(),
-                    mw.experts_up.weightsSlice(),
-                    mw.experts_up.scalesSlice(),
-                    BufferSlice.whole(&self.moe_act),
-                    1,
-                    d,
-                    cfg.moe_intermediate_size,
-                    cfg.num_experts_per_tok,
-                    cfg.num_experts,
-                );
+                if (mw.is_hint4l) {
+                    try self.qwen4_kernels.encodeMoeGateUpSiluH4l(
+                        enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        BufferSlice.whole(&self.moe_topk_idx),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        1,
+                        d,
+                        cfg.moe_intermediate_size,
+                        cfg.num_experts_per_tok,
+                        cfg.num_experts,
+                    );
+                } else {
+                    try self.qwen4_kernels.encodeMoeGateUpSiluH8(
+                        enc,
+                        BufferSlice.whole(&self.x_rot_buf),
+                        BufferSlice.whole(&self.moe_topk_idx),
+                        mw.experts_gate.weightsSlice(),
+                        mw.experts_gate.scalesSlice(),
+                        mw.experts_up.weightsSlice(),
+                        mw.experts_up.scalesSlice(),
+                        BufferSlice.whole(&self.moe_act),
+                        1,
+                        d,
+                        cfg.moe_intermediate_size,
+                        cfg.num_experts_per_tok,
+                        cfg.num_experts,
+                    );
+                }
                 try self.int8_kernels.encodeRotateHint8B256(
                     enc,
                     BufferSlice.whole(&self.moe_sh_act),
@@ -7836,27 +7873,50 @@ pub const Qwen4MetalSession = struct {
                 enc.memoryBarrier();
             }
 
-            // Wave 4 (or Wave 5 fallback): Zero-barrier 256-TG HINT8 routed down + shared down + HC inject!
-            try self.qwen4_kernels.encodeMoeDownInjectH8(
-                enc,
-                BufferSlice.whole(&self.moe_act_rot),
-                BufferSlice.whole(&self.moe_topk_idx),
-                BufferSlice.whole(&self.moe_topk_w),
-                mw.experts_down.weightsSlice(),
-                mw.experts_down.scalesSlice(),
-                BufferSlice.whole(&self.moe_sh_act_rot),
-                BufferSlice.whole(&self.moe_sh_gate),
-                mw.shared_down.weightsSlice(),
-                mw.shared_down.scalesSlice(),
-                BufferSlice.whole(&self.hc_inject),
-                BufferSlice.whole(&self.hyper_buf),
-                d,
-                cfg.moe_intermediate_size,
-                cfg.shared_expert_intermediate_size,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-                hc,
-            );
+            // Wave 4 (or Wave 5 fallback): Zero-barrier 256-TG routed down + shared down + HC inject!
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeDownInjectH4l(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    hc,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeDownInjectH8(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_topk_idx),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    hc,
+                );
+            }
             enc.memoryBarrier();
             return;
         }
@@ -7906,22 +7966,41 @@ pub const Qwen4MetalSession = struct {
             enc.memoryBarrier();
 
             // Wave 3: 64-TG/expert Deduplicated Routed gate+up+SiLU || FP16 FWHT-256 of shared activation
-            try self.qwen4_kernels.encodeMoeGateUpSiluDedupH8(
-                enc,
-                BufferSlice.whole(&self.x_rot_buf),
-                BufferSlice.whole(&self.moe_exp_offsets),
-                BufferSlice.whole(&self.moe_sorted_slots),
-                mw.experts_gate.weightsSlice(),
-                mw.experts_gate.scalesSlice(),
-                mw.experts_up.weightsSlice(),
-                mw.experts_up.scalesSlice(),
-                BufferSlice.whole(&self.moe_act),
-                seq_len,
-                d,
-                cfg.moe_intermediate_size,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-            );
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGateUpSiluDedupH4l(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGateUpSiluDedupH8(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            }
             try self.qwen4_kernels.encodeRotateHint8B256F16(
                 enc,
                 BufferSlice.whole(&self.moe_sh_act),
@@ -7943,29 +8022,54 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Wave 5: Zero-barrier HINT8 routed down + shared down + HC inject (half4 activation loads!)
-            try self.qwen4_kernels.encodeMoeDownInjectDedupH8F16(
-                enc,
-                BufferSlice.whole(&self.moe_act_rot),
-                BufferSlice.whole(&self.moe_exp_offsets),
-                BufferSlice.whole(&self.moe_sorted_slots),
-                BufferSlice.whole(&self.moe_topk_w),
-                mw.experts_down.weightsSlice(),
-                mw.experts_down.scalesSlice(),
-                BufferSlice.whole(&self.moe_sh_act_rot),
-                BufferSlice.whole(&self.moe_sh_gate),
-                mw.shared_down.weightsSlice(),
-                mw.shared_down.scalesSlice(),
-                BufferSlice.whole(&self.hc_inject),
-                BufferSlice.whole(&self.hyper_buf),
-                seq_len,
-                d,
-                cfg.moe_intermediate_size,
-                cfg.shared_expert_intermediate_size,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-                hc,
-            );
+            // Wave 5: Zero-barrier routed down + shared down + HC inject (half4 activation loads!)
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeDownInjectDedupH4lF16(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    hc,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeDownInjectDedupH8F16(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    BufferSlice.whole(&self.moe_topk_w),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sh_act_rot),
+                    BufferSlice.whole(&self.moe_sh_gate),
+                    mw.shared_down.weightsSlice(),
+                    mw.shared_down.scalesSlice(),
+                    BufferSlice.whole(&self.hc_inject),
+                    BufferSlice.whole(&self.hyper_buf),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.shared_expert_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                    hc,
+                );
+            }
             enc.memoryBarrier();
             return;
         }
@@ -8055,8 +8159,8 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            // Indirect-grid Fused Grouped W8A8 NAX routed gate+up+SiLU+FWHT-256+i8 || W8A8 NAX shared expert down
-            const use_fused_moe_gu_fwht = cfg.moe_intermediate_size == 512 and
+            // Indirect-grid Fused Grouped NAX routed gate+up+SiLU || W8A8 NAX shared expert down
+            const use_fused_moe_gu_fwht = !mw.is_hint4l and cfg.moe_intermediate_size == 512 and
                 self.qwen4_kernels.moe_grouped_gate_up_silu_fwht_i8_w8a8_nax_pc != null;
             if (use_fused_moe_gu_fwht) {
                 try self.qwen4_kernels.encodeMoeGroupedGateUpSiluFwhtI8W8A8NaxIndirect(
@@ -8071,6 +8175,24 @@ pub const Qwen4MetalSession = struct {
                     mw.experts_up.scalesSlice(),
                     BufferSlice.whole(&self.moe_sorted_act_i8),
                     BufferSlice.whole(&self.moe_sorted_act_scales),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            } else if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluW4A8NaxIndirect(
+                    enc,
+                    BufferSlice.whole(&self.moe_sorted_x_i8),
+                    BufferSlice.whole(&self.moe_sorted_x_scales),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_worklist),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
                     seq_len,
                     d,
                     cfg.moe_intermediate_size,
@@ -8124,22 +8246,40 @@ pub const Qwen4MetalSession = struct {
                 enc.memoryBarrier();
             }
 
-            // Indirect-grid Grouped W8A8 NAX routed down -> FP16 `moe_sorted_down`!
-            try self.qwen4_kernels.encodeMoeGroupedDownW8A8NaxIndirect(
-                enc,
-                BufferSlice.whole(&self.moe_sorted_act_i8),
-                BufferSlice.whole(&self.moe_sorted_act_scales),
-                BufferSlice.whole(&self.moe_exp_offsets),
-                BufferSlice.whole(&self.moe_worklist),
-                mw.experts_down.weightsSlice(),
-                mw.experts_down.scalesSlice(),
-                BufferSlice.whole(&self.moe_sorted_down),
-                seq_len,
-                d,
-                cfg.moe_intermediate_size,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-            );
+            // Indirect-grid Grouped NAX routed down -> FP16 `moe_sorted_down`!
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGroupedDownW4A8NaxIndirect(
+                    enc,
+                    BufferSlice.whole(&self.moe_sorted_act_i8),
+                    BufferSlice.whole(&self.moe_sorted_act_scales),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_worklist),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGroupedDownW8A8NaxIndirect(
+                    enc,
+                    BufferSlice.whole(&self.moe_sorted_act_i8),
+                    BufferSlice.whole(&self.moe_sorted_act_scales),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_worklist),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            }
             enc.memoryBarrier();
         } else {
             // Non-NAX HINT8-PC grouped prefill fallback
@@ -8189,22 +8329,41 @@ pub const Qwen4MetalSession = struct {
             }
             enc.memoryBarrier();
 
-            try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH8Fallback(
-                enc,
-                BufferSlice.whole(&self.x_rot_buf),
-                BufferSlice.whole(&self.moe_exp_offsets),
-                BufferSlice.whole(&self.moe_sorted_slots),
-                mw.experts_gate.weightsSlice(),
-                mw.experts_gate.scalesSlice(),
-                mw.experts_up.weightsSlice(),
-                mw.experts_up.scalesSlice(),
-                BufferSlice.whole(&self.moe_act),
-                seq_len,
-                d,
-                cfg.moe_intermediate_size,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-            );
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH4lFallback(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGroupedGateUpSiluH8Fallback(
+                    enc,
+                    BufferSlice.whole(&self.x_rot_buf),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    BufferSlice.whole(&self.moe_sorted_slots),
+                    mw.experts_gate.weightsSlice(),
+                    mw.experts_gate.scalesSlice(),
+                    mw.experts_up.weightsSlice(),
+                    mw.experts_up.scalesSlice(),
+                    BufferSlice.whole(&self.moe_act),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            }
             try self.int8_kernels.encodeRotateHint8B256(
                 enc,
                 BufferSlice.whole(&self.moe_sh_act),
@@ -8236,19 +8395,35 @@ pub const Qwen4MetalSession = struct {
             );
             enc.memoryBarrier();
 
-            try self.qwen4_kernels.encodeMoeGroupedDownH8Fallback(
-                enc,
-                BufferSlice.whole(&self.moe_act_rot),
-                BufferSlice.whole(&self.moe_exp_offsets),
-                mw.experts_down.weightsSlice(),
-                mw.experts_down.scalesSlice(),
-                BufferSlice.whole(&self.moe_sorted_down),
-                seq_len,
-                d,
-                cfg.moe_intermediate_size,
-                cfg.num_experts_per_tok,
-                cfg.num_experts,
-            );
+            if (mw.is_hint4l) {
+                try self.qwen4_kernels.encodeMoeGroupedDownH4lFallback(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            } else {
+                try self.qwen4_kernels.encodeMoeGroupedDownH8Fallback(
+                    enc,
+                    BufferSlice.whole(&self.moe_act_rot),
+                    BufferSlice.whole(&self.moe_exp_offsets),
+                    mw.experts_down.weightsSlice(),
+                    mw.experts_down.scalesSlice(),
+                    BufferSlice.whole(&self.moe_sorted_down),
+                    seq_len,
+                    d,
+                    cfg.moe_intermediate_size,
+                    cfg.num_experts_per_tok,
+                    cfg.num_experts,
+                );
+            }
             enc.memoryBarrier();
         }
 

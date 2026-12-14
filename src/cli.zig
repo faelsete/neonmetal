@@ -260,6 +260,8 @@ pub const ConvertQwen4Opts = struct {
     source_dir: []const u8,
     out_path: []const u8,
     dflash2_dir: ?[]const u8 = null,
+    moe_hint4l: bool = false,
+    include_vision: bool = true,
 };
 
 pub const GenerateQwen4Opts = struct {
@@ -273,6 +275,8 @@ pub const GenerateQwen4Opts = struct {
     use_chat_template: bool = false,
     max_tokens: usize = 64,
     max_context: usize = 32768,
+    initial_kv_cap: ?usize = null,
+    load_vision: bool = true,
     prefill_chunk: usize = serve.q4_backend.DEFAULT_QWEN4_PREFILL_CHUNK,
     kv_quant: metal.KvPrecision = .i8,
     draft_mode: qwen38.DraftMode = .cascade,
@@ -1022,6 +1026,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         var source_dir: ?[]const u8 = null;
         var out_path: ?[]const u8 = null;
         var dflash2_dir: ?[]const u8 = null;
+        var moe_hint4l: bool = false;
+        var include_vision: bool = true;
 
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -1034,6 +1040,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
                 dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--moe-hint4l")) {
+                moe_hint4l = true;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                include_vision = false;
             } else {
                 return error.InvalidArgument;
             }
@@ -1042,6 +1052,8 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             .source_dir = source_dir orelse return error.MissingArgument,
             .out_path = out_path orelse return error.MissingArgument,
             .dflash2_dir = dflash2_dir,
+            .moe_hint4l = moe_hint4l,
+            .include_vision = include_vision,
         } };
     }
     if (std.mem.eql(u8, sub, "generate-qwen4")) {
@@ -1088,6 +1100,13 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 opts.prefill_chunk = val;
             } else if (std.mem.eql(u8, flag, "--kv-quant")) {
                 opts.kv_quant = try parseKvQuant(try nextValue(args, &i));
+            } else if (std.mem.eql(u8, flag, "--kv-cap")) {
+                const raw = try nextValue(args, &i);
+                const val = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidArgument;
+                if (val == 0) return error.InvalidArgument;
+                opts.initial_kv_cap = val;
+            } else if (std.mem.eql(u8, flag, "--no-vision")) {
+                opts.load_vision = false;
             } else if (std.mem.eql(u8, flag, "--dflash2-dir") or std.mem.eql(u8, flag, "--dflash2-model")) {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
@@ -3032,20 +3051,31 @@ fn runServeQwen4(io: Io, opts: ServeOpts, out: *Io.Writer) !void {
 
 pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
+    const quant_label: []const u8 = if (opts.moe_hint4l) "hint8_pc+moe_hint4l" else "hint8_pc";
     try out.print(
-        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant=hint8_pc, dflash2={s}) ...\n",
-        .{ opts.source_dir, opts.out_path, opts.dflash2_dir orelse "none" },
+        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant={s}, vision={}, dflash2={s}) ...\n",
+        .{ opts.source_dir, opts.out_path, quant_label, opts.include_vision, opts.dflash2_dir orelse "none" },
     );
     try out.flush();
 
     var device = try metal.Device.initDefault();
     defer device.deinit();
 
-    const report = try qwen4.convertMlxDirToRfrt(alloc, &device, Io.Dir.cwd(), io, opts.source_dir, opts.out_path, opts.dflash2_dir);
+    const report = try qwen4.convert.convertMlxDirToRfrtWithOptions(
+        alloc,
+        &device,
+        Io.Dir.cwd(),
+        io,
+        opts.source_dir,
+        opts.out_path,
+        opts.dflash2_dir,
+        .{ .moe_hint4l = opts.moe_hint4l, .include_vision = opts.include_vision },
+    );
     try out.print(
-        "Done in {d:.2} s: quant=hint8_pc, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
+        "Done in {d:.2} s: quant={s}, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
         .{
             report.elapsed_ms / 1000.0,
+            quant_label,
             report.total_tensors,
             report.gpu_tensors,
             report.host_mmap_tensors,
@@ -3074,7 +3104,14 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     var q38_kernels = try qwen38.Qwen38KernelLib.init(&device);
     defer q38_kernels.deinit();
 
-    var weights = qwen4.Qwen4MetalWeights.loadFromRfrt(alloc, &device, Io.Dir.cwd(), io, opts.model_path) catch |err| {
+    var weights = qwen4.Qwen4MetalWeights.loadFromRfrtWithOptions(
+        alloc,
+        &device,
+        Io.Dir.cwd(),
+        io,
+        opts.model_path,
+        .{ .load_vision = opts.load_vision },
+    ) catch |err| {
         if (err == error.ObsoleteCheckpointRequiresReconvert) {
             try out.print(
                 "Error: '{s}' is an obsolete Qwen4 checkpoint (missing canonical HINT8-PC or legacy format). Re-run `refract convert-qwen4` to build a canonical pure 8-bit HINT8-PC checkpoint.\n",
@@ -3333,6 +3370,7 @@ pub fn runGenerateQwen4(io: Io, opts: GenerateQwen4Opts, out: *Io.Writer) !void 
     const req_max_seq = @max(opts.max_context, effective_prompt_len + opts.max_tokens + 16);
     var sess = try qwen4.Qwen4MetalSession.init(alloc, &device, &q4_kernels, &q38_kernels, &weights, .{
         .max_seq = req_max_seq,
+        .initial_kv_cap = opts.initial_kv_cap,
         .max_prefill_chunk = opts.prefill_chunk,
         .max_verify_tokens = max_verify,
         .kv_precision = opts.kv_quant,

@@ -23,6 +23,11 @@ const HINT8_BLOCK_SIZE = config_mod.HINT8_BLOCK_SIZE;
 const STREAM_BUF_BYTES: usize = 64 * 1024 * 1024;
 const GPU_CHUNK_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+pub const ConvertOptions = struct {
+    moe_hint4l: bool = false,
+    include_vision: bool = true,
+};
+
 pub const ConvertReport = struct {
     total_tensors: usize,
     gpu_tensors: usize,
@@ -311,6 +316,8 @@ const PlanSource = union(enum) {
     owned_bytes: []u8,
     hint8_from_a8g64: Hint8FromA8G64Job,
     hint8_from_bf16: Hint8FromBf16Job,
+    hint4l_from_a8g64: Hint8FromA8G64Job,
+    hint4l_from_bf16: Hint8FromBf16Job,
     dflash2_f32: DFlash2F32Job,
     dflash2_i8: DFlash2I8Job,
     written_by_pair: void,
@@ -469,6 +476,125 @@ const GpuHint8Converter = struct {
             r0 += rc;
         }
     }
+
+    fn convertA8G64ToHint4lFile(
+        self: *GpuHint8Converter,
+        idx: *StreamingSafetensorsIndex,
+        io: Io,
+        out_file: *Io.File,
+        w_out_offset: u64,
+        s_out_offset: u64,
+        job: Hint8FromA8G64Job,
+    ) !void {
+        const cols = job.cols;
+        const packed_cols = cols / 2;
+        const groups = cols / AFFINE_GROUP_SIZE;
+        const num_blocks = cols / HINT8_BLOCK_SIZE;
+        const sw_bytes = try self.src_w_buf.asBytesMut();
+        const ss_bytes = try self.src_s_buf.asBytesMut();
+        const sb_bytes = try self.src_b_buf.asBytesMut();
+        const dw_bytes = try self.dst_w_buf.asBytesMut();
+        const ds_bytes = try self.dst_s_buf.asBytesMut();
+
+        const exp_rows = job.rows_per_expert;
+        const max_e_by_w = @max(@as(usize, 1), GPU_CHUNK_MAX_BYTES / (exp_rows * cols));
+        const max_e_by_sb = @max(@as(usize, 1), (4 * 1024 * 1024) / (exp_rows * groups * 2));
+        const max_e_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / (exp_rows * num_blocks * 4));
+        const chunk_e = @min(job.num_experts, @min(max_e_by_w, @min(max_e_by_sb, max_e_by_ds)));
+
+        var e0: usize = 0;
+        while (e0 < job.num_experts) {
+            const ec = @min(chunk_e, job.num_experts - e0);
+            const r0 = e0 * exp_rows;
+            const rc = ec * exp_rows;
+            const src_w_len = rc * cols;
+            const sb_len = rc * groups * 2;
+            const dst_w_len = rc * packed_cols;
+            const ds_len = ec * num_blocks * exp_rows * 4;
+
+            try idx.readSliceAt(job.src_w, @as(u64, r0) * @as(u64, cols), sw_bytes[0..src_w_len]);
+            try idx.readSliceAt(job.src_s, @as(u64, r0) * @as(u64, groups * 2), ss_bytes[0..sb_len]);
+            try idx.readSliceAt(job.src_b, @as(u64, r0) * @as(u64, groups * 2), sb_bytes[0..sb_len]);
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try self.kernels.encodeA8G64ToHint4lB256(
+                    &enc,
+                    BufferSlice.whole(&self.src_w_buf),
+                    BufferSlice.whole(&self.src_s_buf),
+                    BufferSlice.whole(&self.src_b_buf),
+                    BufferSlice.whole(&self.dst_w_buf),
+                    BufferSlice.whole(&self.dst_s_buf),
+                    ec,
+                    exp_rows,
+                    cols,
+                );
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_convert_hint4l_b256");
+
+            try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, r0) * @as(u64, packed_cols), dw_bytes[0..dst_w_len]);
+            try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, e0) * @as(u64, num_blocks * exp_rows * 4), ds_bytes[0..ds_len]);
+            e0 += ec;
+        }
+    }
+
+    fn convertBf16ToHint4lFile(
+        self: *GpuHint8Converter,
+        idx: *StreamingSafetensorsIndex,
+        io: Io,
+        out_file: *Io.File,
+        w_out_offset: u64,
+        s_out_offset: u64,
+        job: Hint8FromBf16Job,
+    ) !void {
+        const cols = job.cols;
+        const packed_cols = cols / 2;
+        const num_blocks = cols / HINT8_BLOCK_SIZE;
+        const sw_bytes = try self.src_w_buf.asBytesMut();
+        const dw_bytes = try self.dst_w_buf.asBytesMut();
+        const ds_bytes = try self.dst_s_buf.asBytesMut();
+
+        const exp_rows = job.rows_per_expert;
+        const max_e_by_in = @max(@as(usize, 1), GPU_CHUNK_MAX_BYTES / (exp_rows * cols * 2));
+        const max_e_by_ds = @max(@as(usize, 1), (4 * 1024 * 1024) / (exp_rows * num_blocks * 4));
+        const chunk_e = @min(job.num_experts, @min(max_e_by_in, max_e_by_ds));
+
+        var e0: usize = 0;
+        while (e0 < job.num_experts) {
+            const ec = @min(chunk_e, job.num_experts - e0);
+            const r0 = e0 * exp_rows;
+            const rc = ec * exp_rows;
+            const in_len = rc * cols * 2;
+            const dst_w_len = rc * packed_cols;
+            const ds_len = ec * num_blocks * exp_rows * 4;
+
+            try idx.readSliceAt(job.src_bf16, @as(u64, r0) * @as(u64, cols * 2), sw_bytes[0..in_len]);
+
+            var cmd = try self.device.beginCommandBuffer();
+            defer cmd.deinit();
+            {
+                var enc = try cmd.beginComputeEncoder();
+                defer enc.end();
+                try self.kernels.encodeBf16ToHint4lB256(
+                    &enc,
+                    BufferSlice.whole(&self.src_w_buf),
+                    BufferSlice.whole(&self.dst_w_buf),
+                    BufferSlice.whole(&self.dst_s_buf),
+                    ec,
+                    exp_rows,
+                    cols,
+                );
+            }
+            _ = try cmd.commitAndWait(null, "qwen4_convert_bf16_hint4l_b256");
+
+            try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, r0) * @as(u64, packed_cols), dw_bytes[0..dst_w_len]);
+            try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, e0) * @as(u64, num_blocks * exp_rows * 4), ds_bytes[0..ds_len]);
+            e0 += ec;
+        }
+    }
 };
 
 /// Metal GPU-accelerated streaming conversion of an MLX 8-bit `Qwen4-35B-A3B` directory into a single
@@ -485,6 +611,19 @@ pub fn convertMlxDirToRfrt(
     out_rfrt_path: []const u8,
     dflash2_dir: ?[]const u8,
 ) !ConvertReport {
+    return convertMlxDirToRfrtWithOptions(allocator, device, dir, io, src_dir, out_rfrt_path, dflash2_dir, .{});
+}
+
+pub fn convertMlxDirToRfrtWithOptions(
+    allocator: std.mem.Allocator,
+    device: *Device,
+    dir: Io.Dir,
+    io: Io,
+    src_dir: []const u8,
+    out_rfrt_path: []const u8,
+    dflash2_dir: ?[]const u8,
+    opts: ConvertOptions,
+) !ConvertReport {
     const t0 = Io.Clock.awake.now(io);
 
     var cfg = try Qwen4Config.parseFromDir(allocator, dir, io, src_dir);
@@ -495,7 +634,7 @@ pub fn convertMlxDirToRfrt(
 
     const has_mtp_weights = idx.get("mtp.fc_hidden.weight") != null;
     cfg.has_mtp = has_mtp_weights;
-    const has_vision_weights = idx.get("model.vision_tower.patch_embed.proj.weight") != null;
+    const has_vision_weights = opts.include_vision and (idx.get("model.vision_tower.patch_embed.proj.weight") != null);
     cfg.has_vision = has_vision_weights;
     const has_ple_weights = cfg.has_ple and (idx.get("model.layers.1.ple.key_proj.weight") != null);
     cfg.has_ple = has_ple_weights;
@@ -561,6 +700,7 @@ pub fn convertMlxDirToRfrt(
         alloc: std.mem.Allocator,
         idx: *StreamingSafetensorsIndex,
         plan: *std.ArrayList(PlannedTensor),
+        moe_hint4l: bool = false,
 
         fn addDirect(
             self: *@This(),
@@ -611,6 +751,78 @@ pub fn convertMlxDirToRfrt(
                 res,
                 &.{ rows, groups },
             );
+        }
+
+        fn addHint4l(
+            self: *@This(),
+            dst_prefix: []const u8,
+            src_prefix: []const u8,
+            num_experts: usize,
+            rows_per_expert: usize,
+            cols: usize,
+        ) !void {
+            const total_rows = num_experts * rows_per_expert;
+            const packed_cols = cols / 2;
+            const groups = cols / AFFINE_GROUP_SIZE;
+            const num_blocks = cols / HINT8_BLOCK_SIZE;
+            var db: [128]u8 = undefined;
+            var sb: [160]u8 = undefined;
+
+            const w_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.weight", .{src_prefix}) catch unreachable) orelse return error.MissingTensor;
+            const src_w_bytes: u64 = @as(u64, total_rows) * @as(u64, cols);
+            const dst_w_bytes: u64 = @as(u64, total_rows) * @as(u64, packed_cols);
+            const s_bytes: u64 = @as(u64, num_experts) * @as(u64, num_blocks) * @as(u64, rows_per_expert) * 4;
+
+            const w_entry = try Q4TensorEntry.init(
+                std.fmt.bufPrint(&db, "{s}.weight", .{dst_prefix}) catch unreachable,
+                .u4_nf4,
+                .gpu,
+                &.{ total_rows, packed_cols },
+                0,
+                dst_w_bytes,
+            );
+            const s_entry = try Q4TensorEntry.init(
+                std.fmt.bufPrint(&db, "{s}.scales", .{dst_prefix}) catch unreachable,
+                .f32,
+                .gpu,
+                &.{ num_experts, num_blocks, rows_per_expert },
+                0,
+                s_bytes,
+            );
+
+            const scales_idx = self.plan.items.len + 1;
+            if (w_loc.dtype == .bf16) {
+                if (w_loc.byte_len != src_w_bytes * 2) return error.TensorShapeMismatch;
+                try self.plan.append(self.alloc, .{
+                    .entry = w_entry,
+                    .src = .{ .hint4l_from_bf16 = .{
+                        .src_bf16 = w_loc,
+                        .num_experts = num_experts,
+                        .rows_per_expert = rows_per_expert,
+                        .cols = cols,
+                        .scales_entry_idx = scales_idx,
+                    } },
+                });
+            } else {
+                const s_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.scales", .{src_prefix}) catch unreachable) orelse return error.MissingTensor;
+                const b_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.biases", .{src_prefix}) catch unreachable) orelse return error.MissingTensor;
+                if (w_loc.byte_len != src_w_bytes) return error.TensorShapeMismatch;
+                if (s_loc.byte_len != @as(u64, total_rows) * @as(u64, groups) * 2) return error.TensorShapeMismatch;
+                if (b_loc.byte_len != @as(u64, total_rows) * @as(u64, groups) * 2) return error.TensorShapeMismatch;
+                try self.plan.append(self.alloc, .{
+                    .entry = w_entry,
+                    .src = .{ .hint4l_from_a8g64 = .{
+                        .src_w = w_loc,
+                        .src_s = s_loc,
+                        .src_b = b_loc,
+                        .num_experts = num_experts,
+                        .rows_per_expert = rows_per_expert,
+                        .cols = cols,
+                        .scales_entry_idx = scales_idx,
+                    } },
+                });
+            }
+            try self.plan.append(self.alloc, .{ .entry = s_entry, .src = .written_by_pair });
         }
 
         /// Plans GPU-streaming conversion of a dense (`num_experts = 1`) or MoE (`num_experts = E`)
@@ -886,9 +1098,15 @@ pub fn convertMlxDirToRfrt(
                 fold_norms,
             );
             try self.addDirect(std.fmt.bufPrint(&db, "{s}.moe.gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.gate.weight", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{ c.num_experts, d });
-            try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
-            try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
-            try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
+            if (self.moe_hint4l) {
+                try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
+            } else {
+                try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
+                try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
+            }
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.sh_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert.gate_proj", .{src_pfx}) catch unreachable, 1, c.shared_expert_intermediate_size, d);
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.sh_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert.up_proj", .{src_pfx}) catch unreachable, 1, c.shared_expert_intermediate_size, d);
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.sh_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert.down_proj", .{src_pfx}) catch unreachable, 1, d, c.shared_expert_intermediate_size);
@@ -1003,7 +1221,7 @@ pub fn convertMlxDirToRfrt(
         }
     };
 
-    var p = Planner{ .alloc = allocator, .idx = &idx, .plan = &plan };
+    var p = Planner{ .alloc = allocator, .idx = &idx, .plan = &plan, .moe_hint4l = opts.moe_hint4l };
 
     // 1. Zone 0 (GPU weights): embed_tokens (a8g64), 40 HINT8-B256 layers, PLE, hc_mixer, lm_head, Vision, optional DFlash-2
     try p.addAffine("embed_tokens", "model.embed_tokens", .gpu, cfg.vocab_size, cfg.hidden_size);
@@ -1176,6 +1394,7 @@ pub fn convertMlxDirToRfrt(
     const file_size = trailer_offset + rfrt_io.Q4_TRAILER_BYTES;
 
     var flags: u32 = rfrt_io.FLAG_Q4_HINT8_PC;
+    if (opts.moe_hint4l) flags |= rfrt_io.FLAG_Q4_MOE_HINT4L;
     if (cfg.has_ple) flags |= rfrt_io.FLAG_Q4_HAS_PLE;
     if (cfg.has_mtp) flags |= rfrt_io.FLAG_Q4_HAS_MTP;
     if (cfg.has_dflash2) flags |= rfrt_io.FLAG_Q4_HAS_DFLASH2;
@@ -1224,6 +1443,14 @@ pub fn convertMlxDirToRfrt(
             .hint8_from_bf16 => |job| {
                 const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
                 try gpu_conv.convertBf16ToFile(&idx, io, &out_file, it.entry.data_offset, s_off, job);
+            },
+            .hint4l_from_a8g64 => |job| {
+                const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
+                try gpu_conv.convertA8G64ToHint4lFile(&idx, io, &out_file, it.entry.data_offset, s_off, job);
+            },
+            .hint4l_from_bf16 => |job| {
+                const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
+                try gpu_conv.convertBf16ToHint4lFile(&idx, io, &out_file, it.entry.data_offset, s_off, job);
             },
             .dflash2_f32 => |*job| {
                 const df_st = &df_st_opt.?;

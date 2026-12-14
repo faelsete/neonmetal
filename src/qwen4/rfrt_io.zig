@@ -31,7 +31,7 @@ pub const FLAG_Q4_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_Q4_HAS_VISION: u32 = 1 << 2;
 pub const FLAG_Q4_TIED_EMBEDDINGS: u32 = 1 << 3;
 const OBSOLETE_FLAG_Q4_HINT8_B256: u32 = 1 << 4;
-const OBSOLETE_FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
+pub const FLAG_Q4_MOE_HINT4L: u32 = 1 << 5;
 pub const FLAG_Q4_HAS_DFLASH2: u32 = 1 << 6;
 pub const FLAG_Q4_HINT8_PC: u32 = 1 << 7;
 pub const Q4_KNOWN_FLAGS_MASK: u32 =
@@ -39,6 +39,7 @@ pub const Q4_KNOWN_FLAGS_MASK: u32 =
     FLAG_Q4_HAS_MTP |
     FLAG_Q4_HAS_VISION |
     FLAG_Q4_TIED_EMBEDDINGS |
+    FLAG_Q4_MOE_HINT4L |
     FLAG_Q4_HAS_DFLASH2 |
     FLAG_Q4_HINT8_PC;
 
@@ -67,12 +68,13 @@ pub const Q4DType = enum(u8) {
     bf16 = 2,
     u8 = 3,
     i8 = 4,
+    u4_nf4 = 5,
 
     pub fn tensorByteLen(self: Q4DType, numel: u64) Q4IoError!u64 {
         return switch (self) {
             .f32 => std.math.mul(u64, numel, 4) catch return error.ByteSizeOverflow,
             .f16, .bf16 => std.math.mul(u64, numel, 2) catch return error.ByteSizeOverflow,
-            .u8, .i8 => numel,
+            .u8, .i8, .u4_nf4 => numel,
         };
     }
 
@@ -83,7 +85,7 @@ pub const Q4DType = enum(u8) {
             2 => .bf16,
             3 => .u8,
             4 => .i8,
-            5 => error.ObsoleteCheckpointRequiresReconvert,
+            5 => .u4_nf4,
             else => error.CorruptTensorTable,
         };
     }
@@ -308,6 +310,10 @@ pub const Q4HeaderInfo = struct {
     pub fn hasDFlash2(self: *const Q4HeaderInfo) bool {
         return (self.flags & FLAG_Q4_HAS_DFLASH2) != 0;
     }
+
+    pub fn hasMoeHint4l(self: *const Q4HeaderInfo) bool {
+        return (self.flags & FLAG_Q4_MOE_HINT4L) != 0;
+    }
 };
 
 pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_BYTES]u8) (Q4IoError || config_mod.Qwen4Error)!Q4HeaderInfo {
@@ -320,7 +326,7 @@ pub fn decodeHeaderAndMeta(allocator: std.mem.Allocator, raw: *const [Q4_HEADER_
     if (kind != .qwen4_moe) return error.UnsupportedArchitecture;
 
     const flags = std.mem.readInt(u32, raw[8..12], .little);
-    if ((flags & FLAG_Q4_HINT8_PC) == 0 or (flags & OBSOLETE_FLAG_Q4_HINT8_B256) != 0 or (flags & OBSOLETE_FLAG_Q4_MOE_HINT4L) != 0) {
+    if ((flags & FLAG_Q4_HINT8_PC) == 0 or (flags & OBSOLETE_FLAG_Q4_HINT8_B256) != 0) {
         return error.ObsoleteCheckpointRequiresReconvert;
     }
     if ((flags & ~Q4_KNOWN_FLAGS_MASK) != 0) return error.UnsupportedFlags;

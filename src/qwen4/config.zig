@@ -8,6 +8,8 @@ pub const Qwen4VisionConfig = qwen38.vision.VisionMetadata;
 pub const AFFINE_GROUP_SIZE: usize = 64;
 pub const HINT8_BLOCK_SIZE: usize = metal.int8_kernels.w8a8_hadamard_block_size;
 pub const HINT8_SEED: u32 = metal.int8_kernels.default_hadamard_seed;
+pub const HINT4L_NF4_I8 = [16]i8{ -127, -96, -74, -56, -41, -28, -16, -5, 5, 16, 28, 41, 56, 74, 96, 127 };
+pub const HINT4L_NF4_MIDPOINTS = [15]f32{ -111.5, -85.0, -65.0, -48.5, -34.5, -22.0, -10.5, 0.0, 10.5, 22.0, 34.5, 48.5, 65.0, 85.0, 111.5 };
 pub const MAX_NGRAM_SIZE: usize = 4;
 pub const MAX_NGRAM_HEADS: usize = 32;
 pub const MAX_HC_COUNT: usize = 8;
@@ -843,6 +845,157 @@ pub const Hint8HostMatrix = struct {
     pub fn matvecF64(self: *const Hint8HostMatrix, x: []const f32, out: []f32) void {
         std.debug.assert(self.num_experts == 1);
         self.matvecExpertF64(0, x, out);
+    }
+};
+
+// ============================================================================
+// Native HINT4L Block-256 Host Matrix (FWHT-256 NF4_I8 4.125 bpw + Block-Major F32 Scales)
+// ============================================================================
+
+/// Exact midpoint search mapping normalized rotated value `v` to NF4_I8 nibble `0..15`.
+pub inline fn quantizeNf4Nibble(v: f32) u4 {
+    var idx: u4 = 0;
+    inline for (HINT4L_NF4_MIDPOINTS) |m| {
+        if (v > m) idx += 1;
+    }
+    return idx;
+}
+
+/// Routed MoE expert weight matrix (`HINT4L`, `NF4_I8` B256, `4.125 bpw`):
+/// - `weight`: `[num_experts * rows_per_expert, cols / 2]` packed `u8` (`lo = col 2*k`, `hi = col 2*k + 1`)
+/// - `scales`: `[num_experts, cols / 256, rows_per_expert]` FP32 (per-expert block-major!)
+pub const Hint4lHostMatrix = struct {
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    weight: []u8,
+    scales: []f32,
+    seed: u32 = HINT8_SEED,
+
+    pub fn totalRows(self: *const Hint4lHostMatrix) usize {
+        return self.num_experts * self.rows_per_expert;
+    }
+
+    pub fn packedCols(self: *const Hint4lHostMatrix) usize {
+        return self.cols / 2;
+    }
+
+    pub fn numBlocks(self: *const Hint4lHostMatrix) usize {
+        return self.cols / HINT8_BLOCK_SIZE;
+    }
+
+    pub fn deinit(self: *Hint4lHostMatrix, allocator: std.mem.Allocator) void {
+        allocator.free(self.weight);
+        allocator.free(self.scales);
+        self.* = .{
+            .num_experts = 0,
+            .rows_per_expert = 0,
+            .cols = 0,
+            .weight = &.{},
+            .scales = &.{},
+        };
+    }
+
+    pub fn quantizeFromF32(
+        allocator: std.mem.Allocator,
+        src: []const f32,
+        num_experts: usize,
+        rows_per_expert: usize,
+        cols: usize,
+    ) !Hint4lHostMatrix {
+        std.debug.assert(num_experts > 0 and rows_per_expert > 0 and cols > 0);
+        std.debug.assert(cols % HINT8_BLOCK_SIZE == 0);
+        const total_rows = num_experts * rows_per_expert;
+        std.debug.assert(src.len == total_rows * cols);
+
+        const packed_cols = cols / 2;
+        const num_blocks = cols / HINT8_BLOCK_SIZE;
+        const weight = try allocator.alloc(u8, total_rows * packed_cols);
+        errdefer allocator.free(weight);
+        const scales = try allocator.alloc(f32, num_experts * num_blocks * rows_per_expert);
+        errdefer allocator.free(scales);
+
+        var block: [HINT8_BLOCK_SIZE]f32 = undefined;
+        for (0..num_experts) |e| {
+            const s_exp_base = e * num_blocks * rows_per_expert;
+            for (0..rows_per_expert) |r| {
+                const abs_row = e * rows_per_expert + r;
+                const row_src_base = abs_row * cols;
+                const row_dst_base = abs_row * packed_cols;
+                for (0..num_blocks) |g| {
+                    const col_base = g * HINT8_BLOCK_SIZE;
+                    for (0..HINT8_BLOCK_SIZE) |j| {
+                        const col_u32: u32 = @intCast(col_base + j);
+                        block[j] = src[row_src_base + col_base + j] * metal.int8_kernels.hadamardSignF32(col_u32, HINT8_SEED);
+                    }
+                    metal.int8_kernels.fwht256InPlace(&block);
+
+                    var amax: f32 = 0.0;
+                    for (block) |v| {
+                        const av = @abs(v);
+                        if (av > amax) amax = av;
+                    }
+                    const scale: f32 = amax / 127.0;
+                    const inv_scale: f32 = if (amax > 0.0) 127.0 / amax else 0.0;
+                    scales[s_exp_base + g * rows_per_expert + r] = scale;
+
+                    const dst_blk_base = row_dst_base + g * (HINT8_BLOCK_SIZE / 2);
+                    for (0..HINT8_BLOCK_SIZE / 2) |k| {
+                        const lo = quantizeNf4Nibble(block[2 * k] * inv_scale);
+                        const hi = quantizeNf4Nibble(block[2 * k + 1] * inv_scale);
+                        weight[dst_blk_base + k] = @as(u8, lo) | (@as(u8, hi) << 4);
+                    }
+                }
+            }
+        }
+
+        return .{
+            .num_experts = num_experts,
+            .rows_per_expert = rows_per_expert,
+            .cols = cols,
+            .weight = weight,
+            .scales = scales,
+            .seed = HINT8_SEED,
+        };
+    }
+
+    pub fn matvecExpertF64(self: *const Hint4lHostMatrix, expert_idx: usize, x: []const f32, out: []f32) void {
+        std.debug.assert(expert_idx < self.num_experts);
+        std.debug.assert(x.len == self.cols);
+        std.debug.assert(out.len == self.rows_per_expert);
+        const num_blocks = self.numBlocks();
+        const packed_cols = self.packedCols();
+
+        var x_rot_blocks: [64][HINT8_BLOCK_SIZE]f32 = undefined;
+        std.debug.assert(num_blocks <= 64);
+        for (0..num_blocks) |g| {
+            const col_base = g * HINT8_BLOCK_SIZE;
+            for (0..HINT8_BLOCK_SIZE) |j| {
+                const col_u32: u32 = @intCast(col_base + j);
+                x_rot_blocks[g][j] = x[col_base + j] * metal.int8_kernels.hadamardSignF32(col_u32, self.seed);
+            }
+            metal.int8_kernels.fwht256InPlace(&x_rot_blocks[g]);
+        }
+
+        const w_exp_base = expert_idx * self.rows_per_expert * packed_cols;
+        const s_exp_base = expert_idx * num_blocks * self.rows_per_expert;
+        for (0..self.rows_per_expert) |r| {
+            const w_row = self.weight[w_exp_base + r * packed_cols ..][0..packed_cols];
+            var acc: f64 = 0.0;
+            for (0..num_blocks) |g| {
+                const sc: f64 = self.scales[s_exp_base + g * self.rows_per_expert + r];
+                const blk_bytes = w_row[g * (HINT8_BLOCK_SIZE / 2) ..][0 .. HINT8_BLOCK_SIZE / 2];
+                var blk_dot: f64 = 0.0;
+                for (0..HINT8_BLOCK_SIZE / 2) |k| {
+                    const byte = blk_bytes[k];
+                    const w_lo: f64 = @floatFromInt(HINT4L_NF4_I8[byte & 0xF]);
+                    const w_hi: f64 = @floatFromInt(HINT4L_NF4_I8[byte >> 4]);
+                    blk_dot += w_lo * @as(f64, x_rot_blocks[g][2 * k]) + w_hi * @as(f64, x_rot_blocks[g][2 * k + 1]);
+                }
+                acc += blk_dot * sc;
+            }
+            out[r] = @floatCast(acc);
+        }
     }
 };
 

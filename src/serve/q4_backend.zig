@@ -535,6 +535,8 @@ pub const Qwen4ServeConfig = struct {
     draft_k: usize = 7,
     dflash2_dir: ?[]const u8 = null,
     use_wy64_prefill: bool = true,
+    load_vision: bool = true,
+    initial_kv_cap: ?usize = null,
 };
 
 /// Measured Apple M5 Max pure-8-bit (`HINT8-PC` + indirect MoE) Qwen4-35B-A3B short-context
@@ -928,7 +930,14 @@ pub const Qwen4ServeEngine = struct {
         var q38_kernels = try qwen38.Qwen38KernelLib.init(device);
         errdefer q38_kernels.deinit();
 
-        var weights = try qwen4.Qwen4MetalWeights.loadFromRfrt(allocator, device, dir, io, rfrt_path);
+        var weights = try qwen4.Qwen4MetalWeights.loadFromRfrtWithOptions(
+            allocator,
+            device,
+            dir,
+            io,
+            rfrt_path,
+            .{ .load_vision = cfg.load_vision },
+        );
         errdefer weights.deinit();
 
         const has_mtp_weights: bool = if (@hasField(qwen4.Qwen4Config, "has_mtp"))
@@ -1031,6 +1040,7 @@ pub const Qwen4ServeEngine = struct {
             &self.weights,
             .{
                 .max_seq = cfg.max_context_tokens,
+                .initial_kv_cap = cfg.initial_kv_cap,
                 .max_prefill_chunk = cfg.prefill_chunk,
                 .max_verify_tokens = max_verify,
                 .kv_precision = cfg.kv_precision,

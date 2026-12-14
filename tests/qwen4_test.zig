@@ -1265,13 +1265,13 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
                 try testing.expect(rf.find("mtp.L0.moe.exp_down.weight") == null);
             }
 
-            // Obsolete dtype tag 5 (`u4_nf4`) MUST fail cleanly with ObsoleteCheckpointRequiresReconvert!
-            try testing.expectError(
-                error.ObsoleteCheckpointRequiresReconvert,
-                qwen4.rfrt_io.Q4DType.fromTag(5),
+            // Restored dtype tag 5 (`u4_nf4`) MUST decode cleanly for 24 GB HINT4L MoE checkpoints!
+            try testing.expectEqual(
+                qwen4.rfrt_io.Q4DType.u4_nf4,
+                try qwen4.rfrt_io.Q4DType.fromTag(5),
             );
 
-            // Set obsolete HINT8-B256 (1<<4) / HINT4L (1<<5) or clear FLAG_Q4_HINT8_PC -> MUST fail cleanly!
+            // Set obsolete HINT8-B256 (1<<4) or clear FLAG_Q4_HINT8_PC -> MUST fail cleanly!
             const raw = try dir.readFileAlloc(io, tmp_path, allocator, .limited(64 * 1024 * 1024));
             defer allocator.free(raw);
             const orig_flags = std.mem.readInt(u32, raw[8..12], .little);
@@ -1283,7 +1283,6 @@ test "QWEN4-8: Canonical Pure 8-Bit HINT8-B256 MoE converter parity, obsolete HI
 
             for ([_]u32{
                 orig_flags | (@as(u32, 1) << 4),
-                orig_flags | (@as(u32, 1) << 5),
                 orig_flags & ~qwen4.rfrt_io.FLAG_Q4_HINT8_PC,
             }) |bad_flags| {
                 std.mem.writeInt(u32, raw[8..12], bad_flags, .little);
