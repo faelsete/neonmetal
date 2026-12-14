@@ -76,6 +76,19 @@ Measured on **Apple MacBook Pro M5 (24 GB Unified Memory)** running **Qwen4-35B-
 
 ---
 
+## What Changed vs Upstream (CerebralCoding/refract) — Bottlenecks & Engineering Solutions
+
+| Area / Bottleneck | Upstream `refract` | Problem Identified | NeonMetal Engineering Solution | Measured Result |
+|---|---|---|---|---|
+| **24 GB Mac VRAM (`wired_limit = 20 GiB`)** | Pure `HINT8-PC` weights + full GPU resident model/embed/vision | Exceeded the `20 GiB` macOS `wired_limit` on base Apple M5 24 GB | Restored `HINT4L` (`NF4_I8 B256`) **only** on routed MoE experts while keeping 100% of the trunk in `HINT8-PC` + `--cpu-embed` (`-508 MiB`) + `--vision-on-demand` (`0 B` on text) + `--expert-slots 152` (LRU Expert Store with parallel NVMe `pread`) | **`12.59 GiB` VRAM**, **`92%+` hit rate**, zero swap |
+| **MoE Verify `M=4` on Base M5 (10-Core GPU)** | Original `down_inject_dedup` & redundant NF4 unpacking | `50%` of SIMD lanes sat idle in `down_inject_dedup` plus redundant NF4 unpack work per pass | Rewrote and optimized Metal 4 MoE verify kernels (32-lane utilization in `qwen4_moe_down_inject_dedup_*` and unpack-once `gate`/`up`) | **`-15.47 ms`** (**`-29%`** latency in MoE verify) |
+| **Long-Session Memory Leak** | Unpooled Objective-C/Metal allocations in Zig worker threads; monotonic `kv_cap` / `batch_slots` | Memory grew from **`12.94 GiB → 37 GiB`** (**`25.84 GiB` swap**) over long sessions because Zig worker threads never drained `@autoreleasepool` and `kv_cap` / `batch_slots` never shrank | Added explicit `@autoreleasepool` across all hot paths in `src/metal/bridge.m` + `gpuWorkerMainQwen4` loop + buffer shrinking in `reset()` | Flat RSS across multi-hour agent sessions (`0` swap) |
+| **`256K` Context KV Cache RAM** | Full resident KV + un-tiled QSA indexer (`4.36 GiB` at `256K`) | `idx_raw_k` retained the full sequence (`640 MiB`) and `idx_scores_buf` allocated `4096` queries (`1 GiB`) | Phase 1 Fix A+B (`-1.56 GiB`, `0-ULP`) + **`MFlash-Metal`** (`--kv-hot-tokens 16384`, inspired by `RubenTorney/tarkh`, keeping `0-ULP` `i8` Group-64 + native QSA 100% in RAM + `F_NOCACHE` APFS spill/reload) | **`~390 MiB` at `256K`** (**`-91.3%`** KV RAM, `0-ULP`) |
+| **Re-Prefill Latency on `256K+` Resume** | Ephemeral in-memory KV only | Restarting the server or switching chats discarded KV state and forced a full `256K+` re-prefill | Built **Persistent SSD KV Cache** (`src/qwen4/kv_disk_cache.zig`, `RFKV0001`, `F_NOCACHE`, 7d TTL, 50 GiB LRU, isolated by `model_fingerprint`) | **`~1–2 s`** session resume (`0-ULP`) |
+| **4096-Token Truncation (`guest_session`)** | `shouldUseGuestScope` checked prompt length without output budget | `shouldUseGuestScope` omitted `max_new_tokens`, silently clamping responses at `4096` tokens | Updated `shouldUseGuestScope` to include `max_new_tokens` in total context budget checks | Full long-context generation without silent truncation |
+
+---
+
 ## Requirements
 
 - **Hardware / OS:** Apple Silicon Mac (`aarch64-macos.26.0`, `macOS 26.0+`; verified on MacBook Pro M5 24 GB)
