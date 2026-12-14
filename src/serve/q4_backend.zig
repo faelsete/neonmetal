@@ -23,7 +23,7 @@ pub const DEFAULT_QWEN4_PREFILL_CHUNK: usize = 8192;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const MAX_PREFIX_SLOTS: usize = qwen4.session.MAX_PREFIX_CHECKPOINTS;
 pub const MAX_BATCH_SLOTS: usize = qwen4.session.MAX_BATCH_SLOTS;
-pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 512;
+pub const BATCH_INTERLEAVE_PREFILL_CHUNK: usize = 2048;
 
 /// Handover state emitted when a single-stream request yields mid-decode so it can seamlessly
 /// continue in Batch Slot 0 alongside newly arrived concurrent requests.
@@ -351,7 +351,24 @@ pub const Qwen4ContinuousBatch = struct {
         var tok_slices: [MAX_BATCH_SLOTS][]const u32 = undefined;
         var comp_lg: [MAX_BATCH_SLOTS]bool = undefined;
         var used_m: usize = 0;
-        const fair_share = @max(@as(usize, 1), budget / n_pref);
+
+        // When total remaining prompt tokens exceed `budget`, sort shortest-remaining-first
+        // and pack greedily (leaving >= 1 token per remaining slot) so short prompts finish
+        // and emit token 0 on pass 1 while utilizing 100% of the budget.
+        if (sum_rem > budget) {
+            for (1..n_pref) |i| {
+                const key_si = slot_ids[i];
+                const key_rem = self.slots[key_si].req.prompt.len - self.slots[key_si].prefill_off;
+                var j = i;
+                while (j > 0) : (j -= 1) {
+                    const prev_si = slot_ids[j - 1];
+                    const prev_rem = self.slots[prev_si].req.prompt.len - self.slots[prev_si].prefill_off;
+                    if (prev_rem <= key_rem) break;
+                    slot_ids[j] = prev_si;
+                }
+                slot_ids[j] = key_si;
+            }
+        }
 
         for (0..n_pref) |bi| {
             const si = slot_ids[bi];
@@ -362,7 +379,7 @@ pub const Qwen4ContinuousBatch = struct {
             else blk: {
                 const slots_left = n_pref - bi - 1;
                 const max_here = budget - used_m - slots_left;
-                break :blk @min(rem, @min(fair_share, max_here));
+                break :blk @min(rem, max_here);
             };
             tok_slices[bi] = sl.req.prompt[sl.prefill_off .. sl.prefill_off + take];
             comp_lg[bi] = (sl.prefill_off + take == sl.req.prompt.len);
@@ -1291,6 +1308,16 @@ pub const Qwen4ServeEngine = struct {
                 sl.last_used_seq = 0;
             }
         }
+    }
+
+    pub fn hasExactPrefixCacheHit(self: *const Qwen4ServeEngine, prompt: []const u32) bool {
+        if (prompt.len == 0) return false;
+        for (&self.prefix_slots) |*sl| {
+            if (sl.valid and sl.has_prefill_logits and sl.tokens.items.len == prompt.len and std.mem.eql(u32, sl.tokens.items, prompt)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn findExactPrefixSlot(self: *const Qwen4ServeEngine, tokens: []const u32) ?usize {

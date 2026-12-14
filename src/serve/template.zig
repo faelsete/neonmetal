@@ -895,36 +895,74 @@ fn renderTemplateOnce(
 }
 
 /// Appends `s` escaped as a JSON string literal (including surrounding double quotes).
+/// Uses `@Vector(16, u8)` chunk scanning to bulk-copy clean ASCII/UTF-8 runs without per-byte bounds checks.
 pub fn appendJsonQuotedString(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     s: []const u8,
 ) std.mem.Allocator.Error!void {
-    try out.append(allocator, '"');
-    for (s) |b| {
-        switch (b) {
-            '"' => try out.appendSlice(allocator, "\\\""),
-            '\\' => try out.appendSlice(allocator, "\\\\"),
-            '\x08' => try out.appendSlice(allocator, "\\b"),
-            '\x0c' => try out.appendSlice(allocator, "\\f"),
-            '\n' => try out.appendSlice(allocator, "\\n"),
-            '\r' => try out.appendSlice(allocator, "\\r"),
-            '\t' => try out.appendSlice(allocator, "\\t"),
-            0x00...0x07, 0x0b, 0x0e...0x1f => {
-                var esc: [6]u8 = undefined;
-                const hex = "0123456789abcdef";
-                esc[0] = '\\';
-                esc[1] = 'u';
-                esc[2] = '0';
-                esc[3] = '0';
-                esc[4] = hex[(b >> 4) & 0x0f];
-                esc[5] = hex[b & 0x0f];
-                try out.appendSlice(allocator, &esc);
-            },
-            else => try out.append(allocator, b),
+    try out.ensureUnusedCapacity(allocator, s.len + 2);
+    out.appendAssumeCapacity('"');
+
+    const V16 = @Vector(16, u8);
+    const v_space: V16 = @splat(0x20);
+    const v_quote: V16 = @splat('"');
+    const v_bslash: V16 = @splat('\\');
+
+    var i: usize = 0;
+    var run_start: usize = 0;
+    while (i + 16 <= s.len) {
+        const chunk: V16 = s[i..][0..16].*;
+        const needs_esc = (chunk < v_space) | (chunk == v_quote) | (chunk == v_bslash);
+        const mask: u16 = @bitCast(needs_esc);
+        if (mask == 0) {
+            i += 16;
+            continue;
+        }
+        const first: usize = @ctz(mask);
+        i += first;
+        if (i > run_start) {
+            try out.appendSlice(allocator, s[run_start..i]);
+        }
+        try appendJsonEscapedByte(out, allocator, s[i]);
+        i += 1;
+        run_start = i;
+    }
+    while (i < s.len) : (i += 1) {
+        const b = s[i];
+        if (b < 0x20 or b == '"' or b == '\\') {
+            if (i > run_start) {
+                try out.appendSlice(allocator, s[run_start..i]);
+            }
+            try appendJsonEscapedByte(out, allocator, b);
+            run_start = i + 1;
         }
     }
+    if (s.len > run_start) {
+        try out.appendSlice(allocator, s[run_start..s.len]);
+    }
     try out.append(allocator, '"');
+}
+
+fn appendJsonEscapedByte(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    b: u8,
+) std.mem.Allocator.Error!void {
+    switch (b) {
+        '"' => try out.appendSlice(allocator, "\\\""),
+        '\\' => try out.appendSlice(allocator, "\\\\"),
+        '\x08' => try out.appendSlice(allocator, "\\b"),
+        '\x0c' => try out.appendSlice(allocator, "\\f"),
+        '\n' => try out.appendSlice(allocator, "\\n"),
+        '\r' => try out.appendSlice(allocator, "\\r"),
+        '\t' => try out.appendSlice(allocator, "\\t"),
+        else => {
+            const hex = "0123456789abcdef";
+            const esc = [6]u8{ '\\', 'u', '0', '0', hex[(b >> 4) & 0x0f], hex[b & 0x0f] };
+            try out.appendSlice(allocator, &esc);
+        },
+    }
 }
 
 const SpanBuilder = struct {

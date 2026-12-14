@@ -26,6 +26,8 @@ const GPU_CHUNK_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const ConvertOptions = struct {
     moe_hint4l: bool = false,
     include_vision: bool = true,
+    /// `null` includes MTP when `dflash2_dir == null` and omits the redundant 823 MiB MTP head when DFlash-2 is embedded.
+    include_mtp: ?bool = null,
 };
 
 pub const ConvertReport = struct {
@@ -60,6 +62,9 @@ const SrcDType = enum {
     bf16,
     u8,
     u32,
+    i32,
+    i64,
+    u64,
 
     fn fromStr(s: []const u8) !SrcDType {
         if (std.mem.eql(u8, s, "F32")) return .f32;
@@ -67,6 +72,9 @@ const SrcDType = enum {
         if (std.mem.eql(u8, s, "BF16")) return .bf16;
         if (std.mem.eql(u8, s, "U8")) return .u8;
         if (std.mem.eql(u8, s, "U32")) return .u32;
+        if (std.mem.eql(u8, s, "I32")) return .i32;
+        if (std.mem.eql(u8, s, "I64")) return .i64;
+        if (std.mem.eql(u8, s, "U64")) return .u64;
         return error.UnsupportedDType;
     }
 
@@ -74,7 +82,8 @@ const SrcDType = enum {
         return switch (self) {
             .u8 => 1,
             .f16, .bf16 => 2,
-            .f32, .u32 => 4,
+            .f32, .u32, .i32 => 4,
+            .i64, .u64 => 8,
         };
     }
 };
@@ -270,6 +279,384 @@ const Hint8FromBf16Job = struct {
     scales_entry_idx: usize,
 };
 
+const ExpertFusedLayout = enum {
+    /// `[E, 2 * moe_ff, D]`: rows `[0..moe_ff]` = gate, `[moe_ff..2*moe_ff]` = up.
+    e_2ff_d,
+    /// `[E, D, 2 * moe_ff]`: transposed, cols `[0..moe_ff]` = gate, `[moe_ff..2*moe_ff]` = up.
+    e_d_2ff,
+};
+
+const FusedGateUpFromBf16Job = struct {
+    src_bf16: ShardTensorLoc,
+    layout: ExpertFusedLayout,
+    moe_hint4l: bool = false,
+    num_experts: usize,
+    moe_ff: usize,
+    d: usize,
+    gate_scales_entry_idx: usize,
+    up_weight_entry_idx: usize,
+    up_scales_entry_idx: usize,
+};
+
+const TransposedExpertsFromBf16Job = struct {
+    src_bf16: ShardTensorLoc,
+    moe_hint4l: bool = false,
+    num_experts: usize,
+    rows_per_expert: usize,
+    cols: usize,
+    scales_entry_idx: usize,
+};
+
+const A8G64FromBf16Job = struct {
+    src_bf16: ShardTensorLoc,
+    rows: usize,
+    cols: usize,
+    scales_entry_idx: usize,
+    biases_entry_idx: usize,
+};
+
+const A8G64FromShardedNgramJob = struct {
+    head_offset: u64,
+    rows: usize,
+    cols: usize,
+    scales_entry_idx: usize,
+    biases_entry_idx: usize,
+};
+
+const NormFoldFlags = struct {
+    hc_norm: bool = false,
+    qk_norm: bool = false,
+    idx_norm: bool = false,
+    ple_norm: bool = false,
+    mtp_norm: bool = false,
+    mtp_qk_norm: bool = false,
+    mtp_idx_norm: bool = false,
+};
+
+/// Virtual row-addressed view over HF BF16 sharded Engram tables (`ngram_embedding.shard_0..N-1.weight`).
+const ShardedNgramTable = struct {
+    allocator: std.mem.Allocator,
+    shards: []ShardTensorLoc,
+    shard_row_offsets: []u64, // len = shards.len + 1
+    head_offsets: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0),
+    head_vocab_sizes: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0),
+    num_heads: usize,
+    cols: usize,
+
+    fn deinit(self: *ShardedNgramTable) void {
+        self.allocator.free(self.shards);
+        self.allocator.free(self.shard_row_offsets);
+    }
+
+    fn tryInit(
+        allocator: std.mem.Allocator,
+        idx: *StreamingSafetensorsIndex,
+        cfg: *const Qwen4Config,
+        ple_sp: []const u8,
+    ) !?ShardedNgramTable {
+        var sb: [192]u8 = undefined;
+        const first_name = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_embedding.shard_0.weight", .{ple_sp}) catch return error.CorruptTensorTable;
+        if (idx.get(first_name) == null) return null;
+
+        const n_heads = cfg.ngramHeads();
+        const hdim = cfg.ngramHeadDim();
+        const hash_spec = config_mod.EngramHashSpec.init(cfg, 0);
+
+        var shard_list: std.ArrayList(ShardTensorLoc) = .empty;
+        errdefer shard_list.deinit(allocator);
+        var offsets_list: std.ArrayList(u64) = .empty;
+        errdefer offsets_list.deinit(allocator);
+        try offsets_list.append(allocator, 0);
+
+        var total_rows: u64 = 0;
+        var si: usize = 0;
+        while (true) : (si += 1) {
+            const sname = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_embedding.shard_{d}.weight", .{ ple_sp, si }) catch return error.CorruptTensorTable;
+            const loc = idx.get(sname) orelse break;
+            if (loc.dtype != .bf16 or loc.rank != 2 or loc.dims[1] != hdim) return error.TensorShapeMismatch;
+            if (loc.byte_len != @as(u64, loc.dims[0]) * @as(u64, hdim) * 2) return error.TensorShapeMismatch;
+            try shard_list.append(allocator, loc);
+            total_rows += @as(u64, loc.dims[0]);
+            try offsets_list.append(allocator, total_rows);
+        }
+
+        var head_offsets: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
+        var head_vocab_sizes: [config_mod.MAX_NGRAM_HEADS]u64 = @splat(0);
+        var running_off: u64 = 0;
+        for (0..n_heads) |h| {
+            head_offsets[h] = running_off;
+            head_vocab_sizes[h] = hash_spec.head_vocab_sizes[h];
+            running_off += hash_spec.head_vocab_sizes[h];
+        }
+
+        // Validate & adopt exact `ngram_heads_offsets` / `ngram_heads_vocab_sizes` / `layer_multipliers` when present
+        const off_name = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_heads_offsets", .{ple_sp}) catch return error.CorruptTensorTable;
+        if (idx.get(off_name)) |loc| {
+            if (loc.dtype != .i64 or loc.byte_len != @as(u64, n_heads) * 8) return error.TensorShapeMismatch;
+            const raw = try idx.readAlloc(loc);
+            defer allocator.free(raw);
+            for (0..n_heads) |h| {
+                const v = std.mem.readInt(i64, raw[h * 8 ..][0..8], .little);
+                if (v < 0) return error.TensorShapeMismatch;
+                head_offsets[h] = @intCast(v);
+            }
+        }
+        const vsz_name = std.fmt.bufPrint(&sb, "{s}.ple_embedding.ngram_heads_vocab_sizes", .{ple_sp}) catch return error.CorruptTensorTable;
+        if (idx.get(vsz_name)) |loc| {
+            if (loc.dtype != .i64 or loc.byte_len != @as(u64, n_heads) * 8) return error.TensorShapeMismatch;
+            const raw = try idx.readAlloc(loc);
+            defer allocator.free(raw);
+            for (0..n_heads) |h| {
+                const v = std.mem.readInt(i64, raw[h * 8 ..][0..8], .little);
+                if (v < 0 or @as(u64, @intCast(v)) != hash_spec.head_vocab_sizes[h]) return error.TensorShapeMismatch;
+                head_vocab_sizes[h] = @intCast(v);
+            }
+        }
+        const mul_name = std.fmt.bufPrint(&sb, "{s}.ple_embedding.layer_multipliers", .{ple_sp}) catch return error.CorruptTensorTable;
+        if (idx.get(mul_name)) |loc| {
+            if (loc.dtype != .i64 or loc.byte_len != @as(u64, cfg.ngram_size) * 8) return error.TensorShapeMismatch;
+            const raw = try idx.readAlloc(loc);
+            defer allocator.free(raw);
+            for (0..cfg.ngram_size) |i| {
+                const v = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
+                if (v < 0 or @as(u64, @intCast(v)) != hash_spec.multipliers[i]) return error.TensorShapeMismatch;
+            }
+        }
+
+        for (0..n_heads) |h| {
+            if (head_offsets[h] + head_vocab_sizes[h] > total_rows) return error.TensorShapeMismatch;
+        }
+
+        return .{
+            .allocator = allocator,
+            .shards = try shard_list.toOwnedSlice(allocator),
+            .shard_row_offsets = try offsets_list.toOwnedSlice(allocator),
+            .head_offsets = head_offsets,
+            .head_vocab_sizes = head_vocab_sizes,
+            .num_heads = n_heads,
+            .cols = hdim,
+        };
+    }
+
+    fn findShardIdx(self: *const ShardedNgramTable, abs_row: u64) usize {
+        var lo: usize = 0;
+        var hi: usize = self.shards.len;
+        while (lo + 1 < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.shard_row_offsets[mid] <= abs_row) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn readRowsBf16(
+        self: *const ShardedNgramTable,
+        idx: *StreamingSafetensorsIndex,
+        start_row: u64,
+        row_count: usize,
+        dst_bf16: []u8,
+    ) !void {
+        const row_bytes: u64 = @as(u64, self.cols) * 2;
+        std.debug.assert(dst_bf16.len == @as(usize, @intCast(@as(u64, row_count) * row_bytes)));
+
+        var cur_row: u64 = start_row;
+        var remaining: usize = row_count;
+        var dst_off: usize = 0;
+        var si = self.findShardIdx(cur_row);
+        while (remaining > 0) {
+            const s_start = self.shard_row_offsets[si];
+            const s_end = self.shard_row_offsets[si + 1];
+            const avail: usize = @intCast(s_end - cur_row);
+            const take: usize = @min(remaining, avail);
+            const rel_row = cur_row - s_start;
+            const byte_len: usize = take * self.cols * 2;
+            try idx.readSliceAt(self.shards[si], rel_row * row_bytes, dst_bf16[dst_off .. dst_off + byte_len]);
+            cur_row += @as(u64, take);
+            remaining -= take;
+            dst_off += byte_len;
+            si += 1;
+        }
+    }
+};
+
+fn quantizeBf16RowsRangeToA8G64(
+    src_bf16: []const u16,
+    row_start: usize,
+    row_end: usize,
+    cols: usize,
+    dst_w: []u8,
+    dst_s: []u16,
+    dst_b: []u16,
+) void {
+    const G = AFFINE_GROUP_SIZE;
+    const groups = cols / G;
+    for (row_start..row_end) |r| {
+        const src_row = src_bf16[r * cols ..][0..cols];
+        const w_row = dst_w[r * cols ..][0..cols];
+        const s_row = dst_s[r * groups ..][0..groups];
+        const b_row = dst_b[r * groups ..][0..groups];
+        for (0..groups) |g| {
+            const base = g * G;
+            var vals: [G]f32 = undefined;
+            var min_v: f32 = config_mod.bf16ToF32(src_row[base]);
+            var max_v: f32 = min_v;
+            vals[0] = min_v;
+            for (1..G) |j| {
+                const v = config_mod.bf16ToF32(src_row[base + j]);
+                vals[j] = v;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+            }
+            const span = max_v - min_v;
+            const scale_raw: f32 = if (span > 0.0) span / 255.0 else 0.0;
+            const s_bf16 = config_mod.f32ToBf16(scale_raw);
+            const b_bf16 = config_mod.f32ToBf16(min_v);
+            s_row[g] = s_bf16;
+            b_row[g] = b_bf16;
+            const s_f32 = config_mod.bf16ToF32(s_bf16);
+            const b_f32 = config_mod.bf16ToF32(b_bf16);
+            if (s_f32 > 0.0) {
+                const inv_s: f32 = 1.0 / s_f32;
+                for (0..G) |j| {
+                    const qf = @round((vals[j] - b_f32) * inv_s);
+                    w_row[base + j] = @intFromFloat(std.math.clamp(qf, 0.0, 255.0));
+                }
+            } else {
+                @memset(w_row[base .. base + G], 0);
+            }
+        }
+    }
+}
+
+fn quantizeBf16ChunkToA8G64(
+    src_bf16: []const u16,
+    rows: usize,
+    cols: usize,
+    dst_w: []u8,
+    dst_s: []u16,
+    dst_b: []u16,
+) void {
+    const n_threads: usize = if (rows >= 512) @min(@as(usize, 8), rows / 128) else 1;
+    if (n_threads <= 1) {
+        quantizeBf16RowsRangeToA8G64(src_bf16, 0, rows, cols, dst_w, dst_s, dst_b);
+        return;
+    }
+
+    const Ctx = struct {
+        src_bf16: []const u16,
+        r0: usize,
+        r1: usize,
+        cols: usize,
+        dst_w: []u8,
+        dst_s: []u16,
+        dst_b: []u16,
+        fn run(c: @This()) void {
+            quantizeBf16RowsRangeToA8G64(c.src_bf16, c.r0, c.r1, c.cols, c.dst_w, c.dst_s, c.dst_b);
+        }
+    };
+
+    var threads: [8]?std.Thread = @splat(null);
+    const per = (rows + n_threads - 1) / n_threads;
+    for (1..n_threads) |ti| {
+        const r0 = @min(rows, ti * per);
+        const r1 = @min(rows, r0 + per);
+        if (r0 < r1) {
+            threads[ti] = std.Thread.spawn(.{}, Ctx.run, .{Ctx{
+                .src_bf16 = src_bf16,
+                .r0 = r0,
+                .r1 = r1,
+                .cols = cols,
+                .dst_w = dst_w,
+                .dst_s = dst_s,
+                .dst_b = dst_b,
+            }}) catch blk: {
+                quantizeBf16RowsRangeToA8G64(src_bf16, r0, r1, cols, dst_w, dst_s, dst_b);
+                break :blk null;
+            };
+        }
+    }
+    quantizeBf16RowsRangeToA8G64(src_bf16, 0, @min(rows, per), cols, dst_w, dst_s, dst_b);
+    for (1..n_threads) |ti| {
+        if (threads[ti]) |t| t.join();
+    }
+}
+
+fn convertBf16ToA8G64File(
+    allocator: std.mem.Allocator,
+    idx: *StreamingSafetensorsIndex,
+    io: Io,
+    out_file: *Io.File,
+    w_out_offset: u64,
+    s_out_offset: u64,
+    b_out_offset: u64,
+    job: A8G64FromBf16Job,
+) !void {
+    const cols = job.cols;
+    const groups = cols / AFFINE_GROUP_SIZE;
+    const chunk_rows: usize = @min(job.rows, @max(@as(usize, 1), (32 * 1024 * 1024) / (cols * 2)));
+
+    const src_u16 = try allocator.alloc(u16, chunk_rows * cols);
+    defer allocator.free(src_u16);
+    const dst_w = try allocator.alloc(u8, chunk_rows * cols);
+    defer allocator.free(dst_w);
+    const dst_s = try allocator.alloc(u16, chunk_rows * groups);
+    defer allocator.free(dst_s);
+    const dst_b = try allocator.alloc(u16, chunk_rows * groups);
+    defer allocator.free(dst_b);
+
+    var r0: usize = 0;
+    while (r0 < job.rows) {
+        const rc: usize = @min(chunk_rows, job.rows - r0);
+        const src_slice = src_u16[0 .. rc * cols];
+        try idx.readSliceAt(job.src_bf16, @as(u64, r0) * @as(u64, cols * 2), std.mem.sliceAsBytes(src_slice));
+        quantizeBf16ChunkToA8G64(src_slice, rc, cols, dst_w[0 .. rc * cols], dst_s[0 .. rc * groups], dst_b[0 .. rc * groups]);
+        try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, r0) * @as(u64, cols), dst_w[0 .. rc * cols]);
+        try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, r0) * @as(u64, groups * 2), std.mem.sliceAsBytes(dst_s[0 .. rc * groups]));
+        try rfrt_io.writeExactAt(out_file, io, b_out_offset + @as(u64, r0) * @as(u64, groups * 2), std.mem.sliceAsBytes(dst_b[0 .. rc * groups]));
+        r0 += rc;
+    }
+}
+
+fn convertShardedNgramToA8G64File(
+    allocator: std.mem.Allocator,
+    idx: *StreamingSafetensorsIndex,
+    sharded: *const ShardedNgramTable,
+    io: Io,
+    out_file: *Io.File,
+    w_out_offset: u64,
+    s_out_offset: u64,
+    b_out_offset: u64,
+    job: A8G64FromShardedNgramJob,
+) !void {
+    const cols = job.cols;
+    const groups = cols / AFFINE_GROUP_SIZE;
+    const chunk_rows: usize = @min(job.rows, @max(@as(usize, 1), (32 * 1024 * 1024) / (cols * 2)));
+
+    const src_u16 = try allocator.alloc(u16, chunk_rows * cols);
+    defer allocator.free(src_u16);
+    const dst_w = try allocator.alloc(u8, chunk_rows * cols);
+    defer allocator.free(dst_w);
+    const dst_s = try allocator.alloc(u16, chunk_rows * groups);
+    defer allocator.free(dst_s);
+    const dst_b = try allocator.alloc(u16, chunk_rows * groups);
+    defer allocator.free(dst_b);
+
+    var r0: usize = 0;
+    while (r0 < job.rows) {
+        const rc: usize = @min(chunk_rows, job.rows - r0);
+        const src_slice = src_u16[0 .. rc * cols];
+        try sharded.readRowsBf16(idx, job.head_offset + @as(u64, r0), rc, std.mem.sliceAsBytes(src_slice));
+        quantizeBf16ChunkToA8G64(src_slice, rc, cols, dst_w[0 .. rc * cols], dst_s[0 .. rc * groups], dst_b[0 .. rc * groups]);
+        try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, r0) * @as(u64, cols), dst_w[0 .. rc * cols]);
+        try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, r0) * @as(u64, groups * 2), std.mem.sliceAsBytes(dst_s[0 .. rc * groups]));
+        try rfrt_io.writeExactAt(out_file, io, b_out_offset + @as(u64, r0) * @as(u64, groups * 2), std.mem.sliceAsBytes(dst_b[0 .. rc * groups]));
+        r0 += rc;
+    }
+}
+
 const DFlash2F32Job = struct {
     src_name_buf: [80]u8 = @splat(0),
     src_name_len: u8 = 0,
@@ -318,6 +705,10 @@ const PlanSource = union(enum) {
     hint8_from_bf16: Hint8FromBf16Job,
     hint4l_from_a8g64: Hint8FromA8G64Job,
     hint4l_from_bf16: Hint8FromBf16Job,
+    fused_gate_up_from_bf16: FusedGateUpFromBf16Job,
+    transposed_experts_from_bf16: TransposedExpertsFromBf16Job,
+    a8g64_from_bf16: A8G64FromBf16Job,
+    a8g64_from_sharded_ngram: A8G64FromShardedNgramJob,
     dflash2_f32: DFlash2F32Job,
     dflash2_i8: DFlash2I8Job,
     written_by_pair: void,
@@ -595,7 +986,258 @@ const GpuHint8Converter = struct {
             e0 += ec;
         }
     }
+
+    fn encodeAndWriteExpertSlice(
+        self: *GpuHint8Converter,
+        io: Io,
+        out_file: *Io.File,
+        w_out_offset: u64,
+        s_out_offset: u64,
+        e0: usize,
+        ec: usize,
+        rows: usize,
+        cols: usize,
+        moe_hint4l: bool,
+        label_hint8: []const u8,
+        label_hint4l: []const u8,
+    ) !void {
+        const dw_bytes = try self.dst_w_buf.asBytesMut();
+        const ds_bytes = try self.dst_s_buf.asBytesMut();
+        const rc = ec * rows;
+
+        var cmd = try self.device.beginCommandBuffer();
+        defer cmd.deinit();
+        {
+            var enc = try cmd.beginComputeEncoder();
+            defer enc.end();
+            if (moe_hint4l) {
+                try self.kernels.encodeBf16ToHint4lB256(
+                    &enc,
+                    BufferSlice.whole(&self.src_w_buf),
+                    BufferSlice.whole(&self.dst_w_buf),
+                    BufferSlice.whole(&self.dst_s_buf),
+                    ec,
+                    rows,
+                    cols,
+                );
+            } else {
+                try self.kernels.encodeConvertBf16ToHint8(
+                    &enc,
+                    BufferSlice.whole(&self.src_w_buf),
+                    BufferSlice.whole(&self.dst_w_buf),
+                    BufferSlice.whole(&self.dst_s_buf),
+                    1,
+                    rc,
+                    cols,
+                );
+            }
+        }
+        _ = try cmd.commitAndWait(null, if (moe_hint4l) label_hint4l else label_hint8);
+
+        if (moe_hint4l) {
+            const packed_cols = cols / 2;
+            const num_blocks = cols / HINT8_BLOCK_SIZE;
+            const w_len = rc * packed_cols;
+            const ds_len = ec * num_blocks * rows * 4;
+            try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, e0) * @as(u64, rows * packed_cols), dw_bytes[0..w_len]);
+            try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, e0) * @as(u64, num_blocks * rows * 4), ds_bytes[0..ds_len]);
+        } else {
+            const w_len = rc * cols;
+            const ds_len = rc * 4;
+            try rfrt_io.writeExactAt(out_file, io, w_out_offset + @as(u64, e0) * @as(u64, rows * cols), dw_bytes[0..w_len]);
+            try rfrt_io.writeExactAt(out_file, io, s_out_offset + @as(u64, e0) * @as(u64, rows * 4), ds_bytes[0..ds_len]);
+        }
+    }
+
+    fn convertFusedGateUpBf16ToFile(
+        self: *GpuHint8Converter,
+        allocator: std.mem.Allocator,
+        idx: *StreamingSafetensorsIndex,
+        io: Io,
+        out_file: *Io.File,
+        gate_w_off: u64,
+        gate_s_off: u64,
+        up_w_off: u64,
+        up_s_off: u64,
+        job: FusedGateUpFromBf16Job,
+    ) !void {
+        const moe_ff = job.moe_ff;
+        const d = job.d;
+        const one_exp_elems = moe_ff * d;
+        const one_exp_bf16_bytes = one_exp_elems * 2;
+        const scales_per_exp_bytes = if (job.moe_hint4l) (d / HINT8_BLOCK_SIZE) * moe_ff * 4 else moe_ff * 4;
+        const max_e_by_in: usize = @max(@as(usize, 1), @min(@as(usize, 32 * 1024 * 1024), GPU_CHUNK_MAX_BYTES) / one_exp_bf16_bytes);
+        const max_e_by_ds: usize = @max(@as(usize, 1), (4 * 1024 * 1024) / scales_per_exp_bytes);
+        const chunk_e: usize = @min(job.num_experts, @min(max_e_by_in, max_e_by_ds));
+
+        const raw_e = try allocator.alloc(u16, 2 * one_exp_elems);
+        defer allocator.free(raw_e);
+        const up_host = try allocator.alloc(u16, chunk_e * one_exp_elems);
+        defer allocator.free(up_host);
+
+        const sw_bytes = try self.src_w_buf.asBytesMut();
+        const sw_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, sw_bytes));
+
+        var e0: usize = 0;
+        while (e0 < job.num_experts) {
+            const ec: usize = @min(chunk_e, job.num_experts - e0);
+
+            for (0..ec) |ei| {
+                const exp_abs = e0 + ei;
+                try idx.readSliceAt(
+                    job.src_bf16,
+                    @as(u64, exp_abs) * @as(u64, 2 * one_exp_bf16_bytes),
+                    std.mem.sliceAsBytes(raw_e),
+                );
+                const g_dst = sw_u16[ei * one_exp_elems ..][0..one_exp_elems];
+                const u_dst = up_host[ei * one_exp_elems ..][0..one_exp_elems];
+                switch (job.layout) {
+                    .e_2ff_d => {
+                        @memcpy(g_dst, raw_e[0..one_exp_elems]);
+                        @memcpy(u_dst, raw_e[one_exp_elems .. 2 * one_exp_elems]);
+                    },
+                    .e_d_2ff => {
+                        const stride = 2 * moe_ff;
+                        for (0..d) |c| {
+                            const src_row = raw_e[c * stride ..][0..stride];
+                            for (0..moe_ff) |r| {
+                                g_dst[r * d + c] = src_row[r];
+                                u_dst[r * d + c] = src_row[moe_ff + r];
+                            }
+                        }
+                    },
+                }
+            }
+
+            // 1. Convert gate slice on Metal GPU
+            try self.encodeAndWriteExpertSlice(
+                io,
+                out_file,
+                gate_w_off,
+                gate_s_off,
+                e0,
+                ec,
+                moe_ff,
+                d,
+                job.moe_hint4l,
+                "qwen4_convert_bf16_fused_gate_hint8_pc",
+                "qwen4_convert_bf16_fused_gate_hint4l_b256",
+            );
+
+            // 2. Convert up slice on Metal GPU
+            @memcpy(sw_u16[0 .. ec * one_exp_elems], up_host[0 .. ec * one_exp_elems]);
+            try self.encodeAndWriteExpertSlice(
+                io,
+                out_file,
+                up_w_off,
+                up_s_off,
+                e0,
+                ec,
+                moe_ff,
+                d,
+                job.moe_hint4l,
+                "qwen4_convert_bf16_fused_up_hint8_pc",
+                "qwen4_convert_bf16_fused_up_hint4l_b256",
+            );
+
+            e0 += ec;
+        }
+    }
+
+    fn convertTransposedExpertsBf16ToFile(
+        self: *GpuHint8Converter,
+        allocator: std.mem.Allocator,
+        idx: *StreamingSafetensorsIndex,
+        io: Io,
+        out_file: *Io.File,
+        w_out_offset: u64,
+        s_out_offset: u64,
+        job: TransposedExpertsFromBf16Job,
+    ) !void {
+        const rows = job.rows_per_expert;
+        const cols = job.cols;
+        const one_exp_elems = rows * cols;
+        const one_exp_bf16_bytes = one_exp_elems * 2;
+        const scales_per_exp_bytes = if (job.moe_hint4l) (cols / HINT8_BLOCK_SIZE) * rows * 4 else rows * 4;
+        const max_e_by_in: usize = @max(@as(usize, 1), @min(@as(usize, 32 * 1024 * 1024), GPU_CHUNK_MAX_BYTES) / one_exp_bf16_bytes);
+        const max_e_by_ds: usize = @max(@as(usize, 1), (4 * 1024 * 1024) / scales_per_exp_bytes);
+        const chunk_e: usize = @min(job.num_experts, @min(max_e_by_in, max_e_by_ds));
+
+        const raw_e = try allocator.alloc(u16, one_exp_elems);
+        defer allocator.free(raw_e);
+
+        const sw_bytes = try self.src_w_buf.asBytesMut();
+        const sw_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, sw_bytes));
+
+        var e0: usize = 0;
+        while (e0 < job.num_experts) {
+            const ec: usize = @min(chunk_e, job.num_experts - e0);
+
+            for (0..ec) |ei| {
+                const exp_abs = e0 + ei;
+                try idx.readSliceAt(
+                    job.src_bf16,
+                    @as(u64, exp_abs) * @as(u64, one_exp_bf16_bytes),
+                    std.mem.sliceAsBytes(raw_e),
+                );
+                const dst = sw_u16[ei * one_exp_elems ..][0..one_exp_elems];
+                for (0..cols) |c| {
+                    const src_row = raw_e[c * rows ..][0..rows];
+                    for (0..rows) |r| {
+                        dst[r * cols + c] = src_row[r];
+                    }
+                }
+            }
+
+            try self.encodeAndWriteExpertSlice(
+                io,
+                out_file,
+                w_out_offset,
+                s_out_offset,
+                e0,
+                ec,
+                rows,
+                cols,
+                job.moe_hint4l,
+                "qwen4_convert_bf16_transposed_exp_hint8_pc",
+                "qwen4_convert_bf16_transposed_exp_hint4l_b256",
+            );
+
+            e0 += ec;
+        }
+    }
 };
+
+fn probeShouldFoldOne(allocator: std.mem.Allocator, idx: *StreamingSafetensorsIndex, name: []const u8) !bool {
+    const loc = idx.get(name) orelse return false;
+    const raw = try idx.readAlloc(loc);
+    defer allocator.free(raw);
+    var sum: f64 = 0.0;
+    var count: usize = 0;
+    switch (loc.dtype) {
+        .bf16 => {
+            const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            count = u16s.len;
+            for (u16s) |b| sum += config_mod.bf16ToF32(b);
+        },
+        .f32 => {
+            const f32s: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw));
+            count = f32s.len;
+            for (f32s) |v| sum += v;
+        },
+        .f16 => {
+            const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            count = u16s.len;
+            for (u16s) |bits| {
+                const h: f16 = @bitCast(bits);
+                sum += @as(f32, @floatCast(h));
+            }
+        },
+        else => return false,
+    }
+    if (count == 0) return false;
+    return (sum / @as(f64, @floatFromInt(count))) < 0.5;
+}
 
 /// Metal GPU-accelerated streaming conversion of an MLX 8-bit `Qwen4-35B-A3B` directory into a single
 /// unified pure 8-bit HINT8-B256 `.rfrt` v1 file (`arch_tag = "qwen4-moe"`), converting dense/HC/PLE/MoE
@@ -632,29 +1274,79 @@ pub fn convertMlxDirToRfrtWithOptions(
     var idx = try StreamingSafetensorsIndex.openMlxDir(allocator, dir, io, src_dir);
     defer idx.deinit();
 
-    const has_mtp_weights = idx.get("mtp.fc_hidden.weight") != null;
+    const lm_pfx: []const u8 = if (idx.get("model.language_model.embed_tokens.weight") != null)
+        "model.language_model"
+    else
+        "model";
+    const vis_pfx: []const u8 = if (idx.get("model.visual.patch_embed.proj.weight") != null)
+        "model.visual"
+    else
+        "model.vision_tower";
+
+    var probe_buf: [192]u8 = undefined;
+    const want_mtp = opts.include_mtp orelse (dflash2_dir == null);
+    const has_mtp_weights = want_mtp and (idx.get("mtp.fc_hidden.weight") != null);
     cfg.has_mtp = has_mtp_weights;
-    const has_vision_weights = opts.include_vision and (idx.get("model.vision_tower.patch_embed.proj.weight") != null);
+    const has_vision_weights = opts.include_vision and (idx.get(std.fmt.bufPrint(&probe_buf, "{s}.patch_embed.proj.weight", .{vis_pfx}) catch unreachable) != null);
     cfg.has_vision = has_vision_weights;
-    const has_ple_weights = cfg.has_ple and (idx.get("model.layers.1.ple.key_proj.weight") != null);
+    const ple_probe = std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.ple.key_proj.weight", .{ lm_pfx, cfg.ple_layer_idx }) catch unreachable;
+    const has_ple_weights = cfg.has_ple and (idx.get(ple_probe) != null);
     cfg.has_ple = has_ple_weights;
 
-    var mtp_fold_one = false;
-    if (has_mtp_weights) {
-        const probe_name = if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
-            "mtp.layers.0.self_attn.q_norm.weight"
-        else
-            "mtp.layers.0.attn_hyper_connection.hc_norm.weight";
-        if (idx.get(probe_name)) |loc| {
-            const raw = try idx.readAlloc(loc);
-            defer allocator.free(raw);
-            const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-            var sum: f64 = 0.0;
-            for (u16s) |b| sum += config_mod.bf16ToF32(b);
-            const mean = sum / @as(f64, @floatFromInt(u16s.len));
-            mtp_fold_one = mean < 0.5;
+    var sharded_ngram_opt: ?ShardedNgramTable = null;
+    defer if (sharded_ngram_opt) |*sn| sn.deinit();
+    if (cfg.has_ple) {
+        const ple_sp_init = std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.ple", .{ lm_pfx, cfg.ple_layer_idx }) catch unreachable;
+        sharded_ngram_opt = try ShardedNgramTable.tryInit(allocator, &idx, &cfg, ple_sp_init);
+    }
+
+    var fold_flags = NormFoldFlags{};
+    fold_flags.hc_norm = try probeShouldFoldOne(
+        allocator,
+        &idx,
+        std.fmt.bufPrint(&probe_buf, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{lm_pfx}) catch unreachable,
+    );
+    for (0..cfg.num_hidden_layers) |li| {
+        if (cfg.layer_types[li] == .full_attention) {
+            fold_flags.qk_norm = try probeShouldFoldOne(
+                allocator,
+                &idx,
+                std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.self_attn.q_norm.weight", .{ lm_pfx, li }) catch unreachable,
+            );
+            fold_flags.idx_norm = try probeShouldFoldOne(
+                allocator,
+                &idx,
+                std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.self_attn.indexer.q_layernorm.weight", .{ lm_pfx, li }) catch unreachable,
+            );
+            break;
         }
     }
+    if (cfg.has_ple) {
+        fold_flags.ple_norm = try probeShouldFoldOne(
+            allocator,
+            &idx,
+            std.fmt.bufPrint(&probe_buf, "{s}.layers.{d}.ple.norm_key.weight", .{ lm_pfx, cfg.ple_layer_idx }) catch unreachable,
+        );
+    }
+    if (has_mtp_weights) {
+        const mtp_probe = if (idx.get("mtp.pre_fc_norm_embedding.weight") != null)
+            "mtp.pre_fc_norm_embedding.weight"
+        else if (idx.get("mtp.layers.0.attn_hyper_connection.hc_norm.weight") != null)
+            "mtp.layers.0.attn_hyper_connection.hc_norm.weight"
+        else
+            "mtp.layers.0.self_attn.q_norm.weight";
+        fold_flags.mtp_norm = fold_flags.hc_norm or try probeShouldFoldOne(allocator, &idx, mtp_probe);
+        fold_flags.mtp_qk_norm = if (idx.get("mtp.layers.0.self_attn.q_norm.weight") != null)
+            try probeShouldFoldOne(allocator, &idx, "mtp.layers.0.self_attn.q_norm.weight")
+        else
+            fold_flags.mtp_norm;
+        const mtp_idx_probe = if (idx.get("mtp.layers.0.self_attn.indexer.q_layernorm.weight") != null)
+            "mtp.layers.0.self_attn.indexer.q_layernorm.weight"
+        else
+            "mtp.layers.0.self_attn.indexer.k_layernorm.weight";
+        fold_flags.mtp_idx_norm = try probeShouldFoldOne(allocator, &idx, mtp_idx_probe);
+    }
+    const mtp_fold_one = fold_flags.mtp_norm;
 
     var df_cfg_opt: ?qwen38.dflash2.DFlash2Config = null;
     var df_cfg_json_opt: ?[]u8 = null;
@@ -719,6 +1411,46 @@ pub fn convertMlxDirToRfrtWithOptions(
             try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .direct = loc } });
         }
 
+        fn addBf16DirectOrCast(
+            self: *@This(),
+            dst_name: []const u8,
+            src_name: []const u8,
+            res: Q4Residency,
+            dims: []const usize,
+        ) !void {
+            const loc = self.idx.get(src_name) orelse return error.MissingTensor;
+            var numel: u64 = 1;
+            for (dims) |d| numel = std.math.mul(u64, numel, @as(u64, d)) catch return error.ByteSizeOverflow;
+            if (loc.dtype == .bf16) {
+                if (loc.byte_len != numel * 2) return error.TensorShapeMismatch;
+                const entry = try Q4TensorEntry.init(dst_name, .bf16, res, dims, 0, loc.byte_len);
+                try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .direct = loc } });
+                return;
+            }
+            if (loc.byte_len != numel * loc.dtype.byteSize()) return error.TensorShapeMismatch;
+            const raw = try self.idx.readAlloc(loc);
+            defer self.alloc.free(raw);
+            const out_bytes = try self.alloc.alloc(u8, @intCast(numel * 2));
+            errdefer self.alloc.free(out_bytes);
+            const out_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out_bytes));
+            switch (loc.dtype) {
+                .f32 => {
+                    const f32s: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw));
+                    for (f32s, 0..) |v, i| out_u16[i] = config_mod.f32ToBf16(v);
+                },
+                .f16 => {
+                    const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+                    for (u16s, 0..) |bits, i| {
+                        const h: f16 = @bitCast(bits);
+                        out_u16[i] = config_mod.f32ToBf16(@floatCast(h));
+                    }
+                },
+                else => return error.UnsupportedDType,
+            }
+            const entry = try Q4TensorEntry.init(dst_name, .bf16, res, dims, 0, out_bytes.len);
+            try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .owned_bytes = out_bytes } });
+        }
+
         fn addAffine(
             self: *@This(),
             dst_prefix: []const u8,
@@ -729,10 +1461,38 @@ pub fn convertMlxDirToRfrtWithOptions(
         ) !void {
             const groups = cols / AFFINE_GROUP_SIZE;
             var db: [128]u8 = undefined;
-            var sb: [160]u8 = undefined;
+            var sb: [192]u8 = undefined;
+            const w_src = std.fmt.bufPrint(&sb, "{s}.weight", .{src_prefix}) catch unreachable;
+            const w_loc = self.idx.get(w_src) orelse return error.MissingTensor;
+            if (w_loc.dtype == .bf16) {
+                const w_bytes: u64 = @as(u64, rows) * @as(u64, cols);
+                const sb_bytes: u64 = @as(u64, rows) * @as(u64, groups) * 2;
+                if (w_loc.byte_len != w_bytes * 2) return error.TensorShapeMismatch;
+                const s_idx = self.plan.items.len + 1;
+                const b_idx = self.plan.items.len + 2;
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.weight", .{dst_prefix}) catch unreachable, .u8, res, &.{ rows, cols }, 0, w_bytes),
+                    .src = .{ .a8g64_from_bf16 = .{
+                        .src_bf16 = w_loc,
+                        .rows = rows,
+                        .cols = cols,
+                        .scales_entry_idx = s_idx,
+                        .biases_entry_idx = b_idx,
+                    } },
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.scales", .{dst_prefix}) catch unreachable, .bf16, res, &.{ rows, groups }, 0, sb_bytes),
+                    .src = .written_by_pair,
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.biases", .{dst_prefix}) catch unreachable, .bf16, res, &.{ rows, groups }, 0, sb_bytes),
+                    .src = .written_by_pair,
+                });
+                return;
+            }
             try self.addDirect(
                 std.fmt.bufPrint(&db, "{s}.weight", .{dst_prefix}) catch unreachable,
-                std.fmt.bufPrint(&sb, "{s}.weight", .{src_prefix}) catch unreachable,
+                w_src,
                 .u8,
                 res,
                 &.{ rows, cols },
@@ -751,6 +1511,39 @@ pub fn convertMlxDirToRfrtWithOptions(
                 res,
                 &.{ rows, groups },
             );
+        }
+
+        fn addAffineFromShardedNgram(
+            self: *@This(),
+            dst_prefix: []const u8,
+            head_offset: u64,
+            rows: usize,
+            cols: usize,
+        ) !void {
+            const groups = cols / AFFINE_GROUP_SIZE;
+            const w_bytes: u64 = @as(u64, rows) * @as(u64, cols);
+            const sb_bytes: u64 = @as(u64, rows) * @as(u64, groups) * 2;
+            var db: [128]u8 = undefined;
+            const s_idx = self.plan.items.len + 1;
+            const b_idx = self.plan.items.len + 2;
+            try self.plan.append(self.alloc, .{
+                .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.weight", .{dst_prefix}) catch unreachable, .u8, .host_mmap, &.{ rows, cols }, 0, w_bytes),
+                .src = .{ .a8g64_from_sharded_ngram = .{
+                    .head_offset = head_offset,
+                    .rows = rows,
+                    .cols = cols,
+                    .scales_entry_idx = s_idx,
+                    .biases_entry_idx = b_idx,
+                } },
+            });
+            try self.plan.append(self.alloc, .{
+                .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.scales", .{dst_prefix}) catch unreachable, .bf16, .host_mmap, &.{ rows, groups }, 0, sb_bytes),
+                .src = .written_by_pair,
+            });
+            try self.plan.append(self.alloc, .{
+                .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.biases", .{dst_prefix}) catch unreachable, .bf16, .host_mmap, &.{ rows, groups }, 0, sb_bytes),
+                .src = .written_by_pair,
+            });
         }
 
         fn addHint4l(
@@ -911,26 +1704,43 @@ pub fn convertMlxDirToRfrtWithOptions(
 
         fn addNormBf16(self: *@This(), dst_name: []const u8, src_name: []const u8, len: usize, fold_one: bool) !void {
             if (!fold_one) {
-                return self.addDirect(dst_name, src_name, .bf16, .gpu, &.{len});
+                return self.addBf16DirectOrCast(dst_name, src_name, .gpu, &.{len});
             }
             const loc = self.idx.get(src_name) orelse return error.MissingTensor;
-            if (loc.byte_len != len * 2) return error.TensorShapeMismatch;
+            if (loc.byte_len != len * loc.dtype.byteSize()) return error.TensorShapeMismatch;
             const raw = try self.idx.readAlloc(loc);
-            errdefer self.alloc.free(raw);
-            const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-            for (u16s) |*b| {
-                b.* = config_mod.f32ToBf16(1.0 + config_mod.bf16ToF32(b.*));
+            defer self.alloc.free(raw);
+            const out_bytes = try self.alloc.alloc(u8, len * 2);
+            errdefer self.alloc.free(out_bytes);
+            const out_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out_bytes));
+            switch (loc.dtype) {
+                .bf16 => {
+                    const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+                    for (u16s, 0..) |b, i| out_u16[i] = config_mod.f32ToBf16(1.0 + config_mod.bf16ToF32(b));
+                },
+                .f32 => {
+                    const f32s: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw));
+                    for (f32s, 0..) |v, i| out_u16[i] = config_mod.f32ToBf16(1.0 + v);
+                },
+                .f16 => {
+                    const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+                    for (u16s, 0..) |bits, i| {
+                        const h: f16 = @bitCast(bits);
+                        out_u16[i] = config_mod.f32ToBf16(1.0 + @as(f32, @floatCast(h)));
+                    }
+                },
+                else => return error.UnsupportedDType,
             }
-            const entry = try Q4TensorEntry.init(dst_name, .bf16, .gpu, &.{len}, 0, raw.len);
-            try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .owned_bytes = raw } });
+            const entry = try Q4TensorEntry.init(dst_name, .bf16, .gpu, &.{len}, 0, out_bytes.len);
+            try self.plan.append(self.alloc, .{ .entry = entry, .src = .{ .owned_bytes = out_bytes } });
         }
 
         fn addSharedExpertGateBf16(self: *@This(), dst_name: []const u8, src_prefix: []const u8, cols: usize) !void {
-            var sb: [160]u8 = undefined;
+            var sb: [192]u8 = undefined;
             const w_name = std.fmt.bufPrint(&sb, "{s}.weight", .{src_prefix}) catch unreachable;
             const w_loc = self.idx.get(w_name) orelse return error.MissingTensor;
-            if (w_loc.dtype == .bf16) {
-                return self.addDirect(dst_name, w_name, .bf16, .gpu, &.{cols});
+            if (w_loc.dtype == .bf16 or w_loc.dtype == .f32 or w_loc.dtype == .f16) {
+                return self.addBf16DirectOrCast(dst_name, w_name, .gpu, &.{cols});
             }
             const s_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.scales", .{src_prefix}) catch unreachable) orelse return error.MissingTensor;
             const b_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.biases", .{src_prefix}) catch unreachable) orelse return error.MissingTensor;
@@ -983,6 +1793,7 @@ pub fn convertMlxDirToRfrtWithOptions(
                 defer self.alloc.free(merged_f32);
 
                 if (down_w_loc.dtype == .bf16) {
+                    if (down_w_loc.byte_len != lr * hc_dim * 2) return error.TensorShapeMismatch;
                     const dw_raw = try self.idx.readAlloc(down_w_loc);
                     defer self.alloc.free(dw_raw);
                     const u16s: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, dw_raw));
@@ -1009,11 +1820,25 @@ pub fn convertMlxDirToRfrtWithOptions(
                         }
                     }
                 }
+                const inj_elems = c.hc_count * hc_dim;
+                if (inj_loc.byte_len != inj_elems * inj_loc.dtype.byteSize()) return error.TensorShapeMismatch;
                 const inj_raw = try self.idx.readAlloc(inj_loc);
                 defer self.alloc.free(inj_raw);
-                const inj_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, inj_raw));
-                for (0..c.hc_count * hc_dim) |i| {
-                    merged_f32[lr * hc_dim + i] = config_mod.bf16ToF32(inj_u16[i]);
+                const inj_dst = merged_f32[lr * hc_dim ..][0..inj_elems];
+                switch (inj_loc.dtype) {
+                    .bf16 => {
+                        const inj_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, inj_raw));
+                        for (0..inj_elems) |i| inj_dst[i] = config_mod.bf16ToF32(inj_u16[i]);
+                    },
+                    .f32 => @memcpy(std.mem.sliceAsBytes(inj_dst), inj_raw),
+                    .f16 => {
+                        const inj_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, inj_raw));
+                        for (0..inj_elems) |i| {
+                            const h: f16 = @bitCast(inj_u16[i]);
+                            inj_dst[i] = @floatCast(h);
+                        }
+                    },
+                    else => return error.UnsupportedDType,
                 }
 
                 var h8 = try config_mod.Hint8HostMatrix.quantizeFromF32(self.alloc, merged_f32, 1, total_rows, hc_dim);
@@ -1052,17 +1877,190 @@ pub fn convertMlxDirToRfrtWithOptions(
             );
         }
 
-        fn addLayer(self: *@This(), dst_pfx: []const u8, src_pfx: []const u8, c: *const Qwen4Config, lt: config_mod.LayerType, fold_norms: bool) !void {
+        fn addRoutedExperts(
+            self: *@This(),
+            dst_pfx: []const u8,
+            src_pfx: []const u8,
+            c: *const Qwen4Config,
+        ) !void {
+            const d = c.hidden_size;
+            const n_exp = c.num_experts;
+            const moe_ff = c.moe_intermediate_size;
+            var db: [128]u8 = undefined;
+            var sb: [192]u8 = undefined;
+
+            const switch_gate_name = std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj.weight", .{src_pfx}) catch unreachable;
+            if (self.idx.get(switch_gate_name) != null) {
+                if (self.moe_hint4l) {
+                    try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, n_exp, moe_ff, d);
+                    try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, n_exp, moe_ff, d);
+                    try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, n_exp, d, moe_ff);
+                } else {
+                    try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, n_exp, moe_ff, d);
+                    try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, n_exp, moe_ff, d);
+                    try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, n_exp, d, moe_ff);
+                }
+                return;
+            }
+
+            // Official HF BF16 fused stacked experts: `mlp.experts.gate_up_proj` + `mlp.experts.down_proj`
+            // When `--moe-hint4l` is enabled, routed experts are quantized to HINT4L (4-bit NF4_I8 B256)
+            // while keeping the dense/attention/shared-expert trunk in HINT8-PC.
+            const gu_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.mlp.experts.gate_up_proj", .{src_pfx}) catch unreachable) orelse return error.MissingTensor;
+            const dn_loc = self.idx.get(std.fmt.bufPrint(&sb, "{s}.mlp.experts.down_proj", .{src_pfx}) catch unreachable) orelse return error.MissingTensor;
+            if (gu_loc.dtype != .bf16 or dn_loc.dtype != .bf16) return error.UnsupportedDType;
+            if (gu_loc.rank != 3 or dn_loc.rank != 3) return error.TensorShapeMismatch;
+            if (gu_loc.dims[0] != n_exp or dn_loc.dims[0] != n_exp) return error.TensorShapeMismatch;
+            if (self.moe_hint4l and (d % HINT8_BLOCK_SIZE != 0 or moe_ff % HINT8_BLOCK_SIZE != 0)) {
+                return error.TensorShapeMismatch;
+            }
+
+            const gu_layout: ExpertFusedLayout = if (gu_loc.dims[1] == 2 * moe_ff and gu_loc.dims[2] == d)
+                .e_2ff_d
+            else if (gu_loc.dims[1] == d and gu_loc.dims[2] == 2 * moe_ff)
+                .e_d_2ff
+            else
+                return error.TensorShapeMismatch;
+
+            const gu_expected_bytes: u64 = @as(u64, n_exp) * @as(u64, 2 * moe_ff) * @as(u64, d) * 2;
+            if (gu_loc.byte_len != gu_expected_bytes) return error.TensorShapeMismatch;
+
+            const gs_idx = self.plan.items.len + 1;
+            const uw_idx = self.plan.items.len + 2;
+            const us_idx = self.plan.items.len + 3;
+
+            if (self.moe_hint4l) {
+                const packed_d = d / 2;
+                const num_blocks_d = d / HINT8_BLOCK_SIZE;
+                const w_gu_bytes: u64 = @as(u64, n_exp) * @as(u64, moe_ff) * @as(u64, packed_d);
+                const s_gu_bytes: u64 = @as(u64, n_exp) * @as(u64, num_blocks_d) * @as(u64, moe_ff) * 4;
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_gate.weight", .{dst_pfx}) catch unreachable, .u4_nf4, .gpu, &.{ n_exp * moe_ff, packed_d }, 0, w_gu_bytes),
+                    .src = .{ .fused_gate_up_from_bf16 = .{
+                        .src_bf16 = gu_loc,
+                        .layout = gu_layout,
+                        .moe_hint4l = true,
+                        .num_experts = n_exp,
+                        .moe_ff = moe_ff,
+                        .d = d,
+                        .gate_scales_entry_idx = gs_idx,
+                        .up_weight_entry_idx = uw_idx,
+                        .up_scales_entry_idx = us_idx,
+                    } },
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_gate.scales", .{dst_pfx}) catch unreachable, .f32, .gpu, &.{ n_exp, num_blocks_d, moe_ff }, 0, s_gu_bytes),
+                    .src = .written_by_pair,
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_up.weight", .{dst_pfx}) catch unreachable, .u4_nf4, .gpu, &.{ n_exp * moe_ff, packed_d }, 0, w_gu_bytes),
+                    .src = .written_by_pair,
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_up.scales", .{dst_pfx}) catch unreachable, .f32, .gpu, &.{ n_exp, num_blocks_d, moe_ff }, 0, s_gu_bytes),
+                    .src = .written_by_pair,
+                });
+            } else {
+                const w_gu_bytes: u64 = @as(u64, n_exp) * @as(u64, moe_ff) * @as(u64, d);
+                const s_gu_bytes: u64 = @as(u64, n_exp) * @as(u64, moe_ff) * 4;
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_gate.weight", .{dst_pfx}) catch unreachable, .i8, .gpu, &.{ n_exp * moe_ff, d }, 0, w_gu_bytes),
+                    .src = .{ .fused_gate_up_from_bf16 = .{
+                        .src_bf16 = gu_loc,
+                        .layout = gu_layout,
+                        .moe_hint4l = false,
+                        .num_experts = n_exp,
+                        .moe_ff = moe_ff,
+                        .d = d,
+                        .gate_scales_entry_idx = gs_idx,
+                        .up_weight_entry_idx = uw_idx,
+                        .up_scales_entry_idx = us_idx,
+                    } },
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_gate.scales", .{dst_pfx}) catch unreachable, .f32, .gpu, &.{ n_exp, moe_ff }, 0, s_gu_bytes),
+                    .src = .written_by_pair,
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_up.weight", .{dst_pfx}) catch unreachable, .i8, .gpu, &.{ n_exp * moe_ff, d }, 0, w_gu_bytes),
+                    .src = .written_by_pair,
+                });
+                try self.plan.append(self.alloc, .{
+                    .entry = try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_up.scales", .{dst_pfx}) catch unreachable, .f32, .gpu, &.{ n_exp, moe_ff }, 0, s_gu_bytes),
+                    .src = .written_by_pair,
+                });
+            }
+
+            // `experts.down_proj`: `[E, D, moe_ff]` (direct) or `[E, moe_ff, D]` (transposed)
+            const raw_dn_elems: u64 = @as(u64, n_exp) * @as(u64, d) * @as(u64, moe_ff);
+            if (dn_loc.byte_len != raw_dn_elems * 2) return error.TensorShapeMismatch;
+            const dn_scales_idx = self.plan.items.len + 1;
+            const dn_w_entry = if (self.moe_hint4l) blk: {
+                const packed_ff = moe_ff / 2;
+                break :blk try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_down.weight", .{dst_pfx}) catch unreachable, .u4_nf4, .gpu, &.{ n_exp * d, packed_ff }, 0, @as(u64, n_exp) * @as(u64, d) * @as(u64, packed_ff));
+            } else try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_down.weight", .{dst_pfx}) catch unreachable, .i8, .gpu, &.{ n_exp * d, moe_ff }, 0, raw_dn_elems);
+
+            const dn_s_entry = if (self.moe_hint4l) blk: {
+                const num_blocks_ff = moe_ff / HINT8_BLOCK_SIZE;
+                break :blk try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_down.scales", .{dst_pfx}) catch unreachable, .f32, .gpu, &.{ n_exp, num_blocks_ff, d }, 0, @as(u64, n_exp) * @as(u64, num_blocks_ff) * @as(u64, d) * 4);
+            } else try Q4TensorEntry.init(std.fmt.bufPrint(&db, "{s}.moe.exp_down.scales", .{dst_pfx}) catch unreachable, .f32, .gpu, &.{ n_exp, d }, 0, @as(u64, n_exp) * @as(u64, d) * 4);
+
+            if (dn_loc.dims[1] == d and dn_loc.dims[2] == moe_ff) {
+                if (self.moe_hint4l) {
+                    try self.plan.append(self.alloc, .{
+                        .entry = dn_w_entry,
+                        .src = .{ .hint4l_from_bf16 = .{
+                            .src_bf16 = dn_loc,
+                            .num_experts = n_exp,
+                            .rows_per_expert = d,
+                            .cols = moe_ff,
+                            .scales_entry_idx = dn_scales_idx,
+                        } },
+                    });
+                } else {
+                    try self.plan.append(self.alloc, .{
+                        .entry = dn_w_entry,
+                        .src = .{ .hint8_from_bf16 = .{
+                            .src_bf16 = dn_loc,
+                            .num_experts = n_exp,
+                            .rows_per_expert = d,
+                            .cols = moe_ff,
+                            .scales_entry_idx = dn_scales_idx,
+                        } },
+                    });
+                }
+            } else if (dn_loc.dims[1] == moe_ff and dn_loc.dims[2] == d) {
+                try self.plan.append(self.alloc, .{
+                    .entry = dn_w_entry,
+                    .src = .{ .transposed_experts_from_bf16 = .{
+                        .src_bf16 = dn_loc,
+                        .moe_hint4l = self.moe_hint4l,
+                        .num_experts = n_exp,
+                        .rows_per_expert = d,
+                        .cols = moe_ff,
+                        .scales_entry_idx = dn_scales_idx,
+                    } },
+                });
+            } else {
+                return error.TensorShapeMismatch;
+            }
+            try self.plan.append(self.alloc, .{
+                .entry = dn_s_entry,
+                .src = .written_by_pair,
+            });
+        }
+
+        fn addLayer(self: *@This(), dst_pfx: []const u8, src_pfx: []const u8, c: *const Qwen4Config, lt: config_mod.LayerType, fold_hc: bool, fold_qk: bool, fold_idx: bool) !void {
             const d = c.hidden_size;
             var db: [128]u8 = undefined;
-            var sb: [160]u8 = undefined;
+            var sb: [192]u8 = undefined;
 
             try self.addHc(
                 std.fmt.bufPrint(&db, "{s}.attn_hc", .{dst_pfx}) catch unreachable,
                 std.fmt.bufPrint(&sb, "{s}.attn_hyper_connection", .{src_pfx}) catch unreachable,
                 c,
                 true,
-                fold_norms,
+                fold_hc,
             );
 
             switch (lt) {
@@ -1071,10 +2069,10 @@ pub fn convertMlxDirToRfrtWithOptions(
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.gdn.z", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.in_proj_z", .{src_pfx}) catch unreachable, 1, c.gdnValueDim(), d);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.gdn.b", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.in_proj_b", .{src_pfx}) catch unreachable, 1, c.linear_num_value_heads, d);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.gdn.a", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.in_proj_a", .{src_pfx}) catch unreachable, 1, c.linear_num_value_heads, d);
-                    try self.addDirect(std.fmt.bufPrint(&db, "{s}.gdn.conv1d", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.conv1d.weight", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{ c.gdnConvDim(), c.linear_conv_kernel_dim });
-                    try self.addDirect(std.fmt.bufPrint(&db, "{s}.gdn.dt_bias", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.dt_bias", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{c.linear_num_value_heads});
-                    try self.addDirect(std.fmt.bufPrint(&db, "{s}.gdn.a_log", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.A_log", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{c.linear_num_value_heads});
-                    try self.addDirect(std.fmt.bufPrint(&db, "{s}.gdn.norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.norm.weight", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{c.linear_value_head_dim});
+                    try self.addBf16DirectOrCast(std.fmt.bufPrint(&db, "{s}.gdn.conv1d", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.conv1d.weight", .{src_pfx}) catch unreachable, .gpu, &.{ c.gdnConvDim(), c.linear_conv_kernel_dim });
+                    try self.addBf16DirectOrCast(std.fmt.bufPrint(&db, "{s}.gdn.dt_bias", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.dt_bias", .{src_pfx}) catch unreachable, .gpu, &.{c.linear_num_value_heads});
+                    try self.addBf16DirectOrCast(std.fmt.bufPrint(&db, "{s}.gdn.a_log", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.A_log", .{src_pfx}) catch unreachable, .gpu, &.{c.linear_num_value_heads});
+                    try self.addBf16DirectOrCast(std.fmt.bufPrint(&db, "{s}.gdn.norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.norm.weight", .{src_pfx}) catch unreachable, .gpu, &.{c.linear_value_head_dim});
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.gdn.out", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.linear_attn.out_proj", .{src_pfx}) catch unreachable, 1, d, c.gdnValueDim());
                 },
                 .full_attention => {
@@ -1082,11 +2080,11 @@ pub fn convertMlxDirToRfrtWithOptions(
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.k", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.k_proj", .{src_pfx}) catch unreachable, 1, c.kvDim(), d);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.v", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.v_proj", .{src_pfx}) catch unreachable, 1, c.kvDim(), d);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.o", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.o_proj", .{src_pfx}) catch unreachable, 1, d, c.qDim());
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.q_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.q_norm.weight", .{src_pfx}) catch unreachable, c.head_dim, fold_norms);
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.k_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.k_norm.weight", .{src_pfx}) catch unreachable, c.head_dim, fold_norms);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.q_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.q_norm.weight", .{src_pfx}) catch unreachable, c.head_dim, fold_qk);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.k_norm", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.k_norm.weight", .{src_pfx}) catch unreachable, c.head_dim, fold_qk);
                     try self.addHint8(std.fmt.bufPrint(&db, "{s}.attn.idx_qk", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.index_qk_proj", .{src_pfx}) catch unreachable, 1, c.indexerProjOutDim(), d);
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_qn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.q_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim, fold_norms);
-                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_kn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.k_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim, fold_norms);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_qn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.q_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim, fold_idx);
+                    try self.addNormBf16(std.fmt.bufPrint(&db, "{s}.attn.idx_kn", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.self_attn.indexer.k_layernorm.weight", .{src_pfx}) catch unreachable, c.indexer_head_dim, fold_idx);
                 },
             }
 
@@ -1095,18 +2093,10 @@ pub fn convertMlxDirToRfrtWithOptions(
                 std.fmt.bufPrint(&sb, "{s}.mlp_hyper_connection", .{src_pfx}) catch unreachable,
                 c,
                 true,
-                fold_norms,
+                fold_hc,
             );
-            try self.addDirect(std.fmt.bufPrint(&db, "{s}.moe.gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.gate.weight", .{src_pfx}) catch unreachable, .bf16, .gpu, &.{ c.num_experts, d });
-            if (self.moe_hint4l) {
-                try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
-                try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
-                try self.addHint4l(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
-            } else {
-                try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.gate_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
-                try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.up_proj", .{src_pfx}) catch unreachable, c.num_experts, c.moe_intermediate_size, d);
-                try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.exp_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.switch_mlp.down_proj", .{src_pfx}) catch unreachable, c.num_experts, d, c.moe_intermediate_size);
-            }
+            try self.addBf16DirectOrCast(std.fmt.bufPrint(&db, "{s}.moe.gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.gate.weight", .{src_pfx}) catch unreachable, .gpu, &.{ c.num_experts, d });
+            try self.addRoutedExperts(dst_pfx, src_pfx, c);
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.sh_gate", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert.gate_proj", .{src_pfx}) catch unreachable, 1, c.shared_expert_intermediate_size, d);
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.sh_up", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert.up_proj", .{src_pfx}) catch unreachable, 1, c.shared_expert_intermediate_size, d);
             try self.addHint8(std.fmt.bufPrint(&db, "{s}.moe.sh_down", .{dst_pfx}) catch unreachable, std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert.down_proj", .{src_pfx}) catch unreachable, 1, d, c.shared_expert_intermediate_size);
@@ -1224,28 +2214,34 @@ pub fn convertMlxDirToRfrtWithOptions(
     var p = Planner{ .alloc = allocator, .idx = &idx, .plan = &plan, .moe_hint4l = opts.moe_hint4l };
 
     // 1. Zone 0 (GPU weights): embed_tokens (a8g64), 40 HINT8-B256 layers, PLE, hc_mixer, lm_head, Vision, optional DFlash-2
-    try p.addAffine("embed_tokens", "model.embed_tokens", .gpu, cfg.vocab_size, cfg.hidden_size);
-
     var d_pfx: [32]u8 = undefined;
-    var s_pfx: [64]u8 = undefined;
+    var s_pfx: [96]u8 = undefined;
+    try p.addAffine(
+        "embed_tokens",
+        std.fmt.bufPrint(&s_pfx, "{s}.embed_tokens", .{lm_pfx}) catch unreachable,
+        .gpu,
+        cfg.vocab_size,
+        cfg.hidden_size,
+    );
+
     for (0..cfg.num_hidden_layers) |li| {
         const dp = std.fmt.bufPrint(&d_pfx, "L{d}", .{li}) catch unreachable;
-        const sp = std.fmt.bufPrint(&s_pfx, "model.layers.{d}", .{li}) catch unreachable;
-        try p.addLayer(dp, sp, &cfg, cfg.layer_types[li], false);
+        const sp = std.fmt.bufPrint(&s_pfx, "{s}.layers.{d}", .{ lm_pfx, li }) catch unreachable;
+        try p.addLayer(dp, sp, &cfg, cfg.layer_types[li], fold_flags.hc_norm, fold_flags.qk_norm, fold_flags.idx_norm);
     }
 
     if (cfg.has_ple) {
-        const ple_sp = std.fmt.bufPrint(&s_pfx, "model.layers.{d}.ple", .{cfg.ple_layer_idx}) catch unreachable;
-        var sb: [160]u8 = undefined;
+        const ple_sp = std.fmt.bufPrint(&s_pfx, "{s}.layers.{d}.ple", .{ lm_pfx, cfg.ple_layer_idx }) catch unreachable;
+        var sb: [192]u8 = undefined;
         try p.addHint8("ple.key_proj", std.fmt.bufPrint(&sb, "{s}.key_proj", .{ple_sp}) catch unreachable, 1, cfg.hcDim(), cfg.ple_embed_dim);
         try p.addHint8("ple.value_proj", std.fmt.bufPrint(&sb, "{s}.value_proj", .{ple_sp}) catch unreachable, 1, cfg.hidden_size, cfg.ple_embed_dim);
-        try p.addNormBf16("ple.norm_key", std.fmt.bufPrint(&sb, "{s}.norm_key.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), false);
-        try p.addNormBf16("ple.norm_query", std.fmt.bufPrint(&sb, "{s}.norm_query.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), false);
-        try p.addNormBf16("ple.norm_conv", std.fmt.bufPrint(&sb, "{s}.norm_conv.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), false);
-        try p.addDirect("ple.conv1d", std.fmt.bufPrint(&sb, "{s}.conv1d.weight", .{ple_sp}) catch unreachable, .bf16, .gpu, &.{ cfg.hcDim(), cfg.ple_conv_kernel_size });
+        try p.addNormBf16("ple.norm_key", std.fmt.bufPrint(&sb, "{s}.norm_key.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), fold_flags.ple_norm);
+        try p.addNormBf16("ple.norm_query", std.fmt.bufPrint(&sb, "{s}.norm_query.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), fold_flags.ple_norm);
+        try p.addNormBf16("ple.norm_conv", std.fmt.bufPrint(&sb, "{s}.norm_conv.weight", .{ple_sp}) catch unreachable, cfg.hcDim(), fold_flags.ple_norm);
+        try p.addBf16DirectOrCast("ple.conv1d", std.fmt.bufPrint(&sb, "{s}.conv1d.weight", .{ple_sp}) catch unreachable, .gpu, &.{ cfg.hcDim(), cfg.ple_conv_kernel_size });
     }
 
-    try p.addHc("hc_mixer", "model.hyper_connection_mixer", &cfg, false, false);
+    try p.addHc("hc_mixer", std.fmt.bufPrint(&s_pfx, "{s}.hyper_connection_mixer", .{lm_pfx}) catch unreachable, &cfg, false, fold_flags.hc_norm);
     if (!cfg.tie_word_embeddings) {
         try p.addHint8("lm_head", "lm_head", 1, cfg.vocab_size, cfg.hidden_size);
     }
@@ -1255,7 +2251,7 @@ pub fn convertMlxDirToRfrtWithOptions(
         try p.addNormBf16("mtp.pre_fc_norm_hid", "mtp.pre_fc_norm_hidden.weight", cfg.hcDim(), mtp_fold_one);
         try p.addHint8("mtp.fc_emb", "mtp.fc_embedding", 1, cfg.hidden_size, cfg.hidden_size);
         try p.addHint8("mtp.fc_hid", "mtp.fc_hidden", 1, cfg.hidden_size, cfg.hidden_size);
-        try p.addLayer("mtp.L0", "mtp.layers.0", &cfg, .full_attention, mtp_fold_one);
+        try p.addLayer("mtp.L0", "mtp.layers.0", &cfg, .full_attention, mtp_fold_one, fold_flags.mtp_qk_norm, fold_flags.mtp_idx_norm);
         try p.addHc("mtp.hc_mixer", "mtp.hyper_connection_mixer", &cfg, false, mtp_fold_one);
     }
 
@@ -1317,31 +2313,31 @@ pub fn convertMlxDirToRfrtWithOptions(
         const vff = vc.intermediate_size;
         const patch_in = vc.in_channels * vc.temporal_patch_size * vc.patch_size * vc.patch_size;
         const merge_dim = vd * vc.spatial_merge_size * vc.spatial_merge_size;
-        try p.addVisionAsF16("vision.patch_embed.w", "model.vision_tower.patch_embed.proj.weight", &.{ vd, patch_in });
-        try p.addVisionAsF32("vision.patch_embed.b", "model.vision_tower.patch_embed.proj.bias", &.{vd});
-        try p.addVisionAsF32("vision.pos_embed", "model.vision_tower.pos_embed.weight", &.{ vc.num_position_embeddings, vd });
         var vb: [128]u8 = undefined;
-        var vs: [160]u8 = undefined;
+        var vs: [192]u8 = undefined;
+        try p.addVisionAsF16("vision.patch_embed.w", std.fmt.bufPrint(&vs, "{s}.patch_embed.proj.weight", .{vis_pfx}) catch unreachable, &.{ vd, patch_in });
+        try p.addVisionAsF32("vision.patch_embed.b", std.fmt.bufPrint(&vs, "{s}.patch_embed.proj.bias", .{vis_pfx}) catch unreachable, &.{vd});
+        try p.addVisionAsF32("vision.pos_embed", std.fmt.bufPrint(&vs, "{s}.pos_embed.weight", .{vis_pfx}) catch unreachable, &.{ vc.num_position_embeddings, vd });
         for (0..vc.depth) |bi| {
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n1.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.norm1.weight", .{bi}) catch unreachable, &.{vd});
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n1.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.norm1.bias", .{bi}) catch unreachable, &.{vd});
-            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.qkv.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.attn.qkv.weight", .{bi}) catch unreachable, &.{ 3 * vd, vd });
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.qkv.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.attn.qkv.bias", .{bi}) catch unreachable, &.{3 * vd});
-            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.proj.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.attn.proj.weight", .{bi}) catch unreachable, &.{ vd, vd });
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.proj.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.attn.proj.bias", .{bi}) catch unreachable, &.{vd});
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n2.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.norm2.weight", .{bi}) catch unreachable, &.{vd});
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n2.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.norm2.bias", .{bi}) catch unreachable, &.{vd});
-            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.fc1.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.mlp.linear_fc1.weight", .{bi}) catch unreachable, &.{ vff, vd });
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.fc1.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.mlp.linear_fc1.bias", .{bi}) catch unreachable, &.{vff});
-            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.fc2.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.mlp.linear_fc2.weight", .{bi}) catch unreachable, &.{ vd, vff });
-            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.fc2.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "model.vision_tower.blocks.{d}.mlp.linear_fc2.bias", .{bi}) catch unreachable, &.{vd});
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n1.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.norm1.weight", .{ vis_pfx, bi }) catch unreachable, &.{vd});
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n1.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.norm1.bias", .{ vis_pfx, bi }) catch unreachable, &.{vd});
+            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.qkv.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.attn.qkv.weight", .{ vis_pfx, bi }) catch unreachable, &.{ 3 * vd, vd });
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.qkv.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.attn.qkv.bias", .{ vis_pfx, bi }) catch unreachable, &.{3 * vd});
+            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.proj.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.attn.proj.weight", .{ vis_pfx, bi }) catch unreachable, &.{ vd, vd });
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.proj.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.attn.proj.bias", .{ vis_pfx, bi }) catch unreachable, &.{vd});
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n2.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.norm2.weight", .{ vis_pfx, bi }) catch unreachable, &.{vd});
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.n2.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.norm2.bias", .{ vis_pfx, bi }) catch unreachable, &.{vd});
+            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.fc1.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.mlp.linear_fc1.weight", .{ vis_pfx, bi }) catch unreachable, &.{ vff, vd });
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.fc1.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.mlp.linear_fc1.bias", .{ vis_pfx, bi }) catch unreachable, &.{vff});
+            try p.addVisionAsF16(std.fmt.bufPrint(&vb, "vision.B{d}.fc2.w", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.mlp.linear_fc2.weight", .{ vis_pfx, bi }) catch unreachable, &.{ vd, vff });
+            try p.addVisionAsF32(std.fmt.bufPrint(&vb, "vision.B{d}.fc2.b", .{bi}) catch unreachable, std.fmt.bufPrint(&vs, "{s}.blocks.{d}.mlp.linear_fc2.bias", .{ vis_pfx, bi }) catch unreachable, &.{vd});
         }
-        try p.addVisionAsF32("vision.merger.norm.w", "model.vision_tower.merger.norm.weight", &.{vd});
-        try p.addVisionAsF32("vision.merger.norm.b", "model.vision_tower.merger.norm.bias", &.{vd});
-        try p.addVisionAsF16("vision.merger.fc1.w", "model.vision_tower.merger.linear_fc1.weight", &.{ merge_dim, merge_dim });
-        try p.addVisionAsF32("vision.merger.fc1.b", "model.vision_tower.merger.linear_fc1.bias", &.{merge_dim});
-        try p.addVisionAsF16("vision.merger.fc2.w", "model.vision_tower.merger.linear_fc2.weight", &.{ vc.out_hidden_size, merge_dim });
-        try p.addVisionAsF32("vision.merger.fc2.b", "model.vision_tower.merger.linear_fc2.bias", &.{vc.out_hidden_size});
+        try p.addVisionAsF32("vision.merger.norm.w", std.fmt.bufPrint(&vs, "{s}.merger.norm.weight", .{vis_pfx}) catch unreachable, &.{vd});
+        try p.addVisionAsF32("vision.merger.norm.b", std.fmt.bufPrint(&vs, "{s}.merger.norm.bias", .{vis_pfx}) catch unreachable, &.{vd});
+        try p.addVisionAsF16("vision.merger.fc1.w", std.fmt.bufPrint(&vs, "{s}.merger.linear_fc1.weight", .{vis_pfx}) catch unreachable, &.{ merge_dim, merge_dim });
+        try p.addVisionAsF32("vision.merger.fc1.b", std.fmt.bufPrint(&vs, "{s}.merger.linear_fc1.bias", .{vis_pfx}) catch unreachable, &.{merge_dim});
+        try p.addVisionAsF16("vision.merger.fc2.w", std.fmt.bufPrint(&vs, "{s}.merger.linear_fc2.weight", .{vis_pfx}) catch unreachable, &.{ vc.out_hidden_size, merge_dim });
+        try p.addVisionAsF32("vision.merger.fc2.b", std.fmt.bufPrint(&vs, "{s}.merger.linear_fc2.bias", .{vis_pfx}) catch unreachable, &.{vc.out_hidden_size});
     }
 
     // 2. Zone 1 (CPU-mmap Engram tables — placed at the end of the file, 4KB aligned!)
@@ -1350,16 +2346,21 @@ pub fn convertMlxDirToRfrtWithOptions(
         const n_heads = cfg.ngramHeads();
         const hdim = cfg.ngramHeadDim();
         var db: [128]u8 = undefined;
-        var sb: [160]u8 = undefined;
+        var sb: [192]u8 = undefined;
         for (0..n_heads) |h| {
             const rows: usize = @intCast(hash_spec.head_vocab_sizes[h]);
-            try p.addAffine(
-                std.fmt.bufPrint(&db, "ple.ngram.{d}", .{h}) catch unreachable,
-                std.fmt.bufPrint(&sb, "model.layers.{d}.ple.ple_embedding.ngram_embedding.{d}", .{ cfg.ple_layer_idx, h }) catch unreachable,
-                .host_mmap,
-                rows,
-                hdim,
-            );
+            const dst_name = std.fmt.bufPrint(&db, "ple.ngram.{d}", .{h}) catch unreachable;
+            if (sharded_ngram_opt) |*sn| {
+                try p.addAffineFromShardedNgram(dst_name, sn.head_offsets[h], rows, hdim);
+            } else {
+                try p.addAffine(
+                    dst_name,
+                    std.fmt.bufPrint(&sb, "{s}.layers.{d}.ple.ple_embedding.ngram_embedding.{d}", .{ lm_pfx, cfg.ple_layer_idx, h }) catch unreachable,
+                    .host_mmap,
+                    rows,
+                    hdim,
+                );
+            }
         }
     }
 
@@ -1451,6 +2452,26 @@ pub fn convertMlxDirToRfrtWithOptions(
             .hint4l_from_bf16 => |job| {
                 const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
                 try gpu_conv.convertBf16ToHint4lFile(&idx, io, &out_file, it.entry.data_offset, s_off, job);
+            },
+            .fused_gate_up_from_bf16 => |job| {
+                const gs_off = plan.items[job.gate_scales_entry_idx].entry.data_offset;
+                const uw_off = plan.items[job.up_weight_entry_idx].entry.data_offset;
+                const us_off = plan.items[job.up_scales_entry_idx].entry.data_offset;
+                try gpu_conv.convertFusedGateUpBf16ToFile(allocator, &idx, io, &out_file, it.entry.data_offset, gs_off, uw_off, us_off, job);
+            },
+            .transposed_experts_from_bf16 => |job| {
+                const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
+                try gpu_conv.convertTransposedExpertsBf16ToFile(allocator, &idx, io, &out_file, it.entry.data_offset, s_off, job);
+            },
+            .a8g64_from_bf16 => |job| {
+                const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
+                const b_off = plan.items[job.biases_entry_idx].entry.data_offset;
+                try convertBf16ToA8G64File(allocator, &idx, io, &out_file, it.entry.data_offset, s_off, b_off, job);
+            },
+            .a8g64_from_sharded_ngram => |job| {
+                const s_off = plan.items[job.scales_entry_idx].entry.data_offset;
+                const b_off = plan.items[job.biases_entry_idx].entry.data_offset;
+                try convertShardedNgramToA8G64File(allocator, &idx, &sharded_ngram_opt.?, io, &out_file, it.entry.data_offset, s_off, b_off, job);
             },
             .dflash2_f32 => |*job| {
                 const df_st = &df_st_opt.?;

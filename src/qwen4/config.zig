@@ -486,7 +486,40 @@ pub const Qwen4Config = struct {
         defer allocator.free(cfg_path);
         const bytes = try dir.readFileAlloc(io, cfg_path, allocator, .limited(4 * 1024 * 1024));
         defer allocator.free(bytes);
-        return parseFromJson(allocator, bytes);
+        var cfg = try parseFromJson(allocator, bytes);
+        errdefer cfg.deinit();
+
+        // Official HF Qwen4 checkpoints place chat stop tokens (`[248046, 248044]`) in
+        // `generation_config.json` while keeping `text_config.eos_token_id = 248044` for Engram padding.
+        if (cfg.stop_token_count <= 1) {
+            const gen_path = try std.fs.path.join(allocator, &.{ dir_path, "generation_config.json" });
+            defer allocator.free(gen_path);
+            if (dir.readFileAlloc(io, gen_path, allocator, .limited(1024 * 1024))) |gen_bytes| {
+                defer allocator.free(gen_bytes);
+                if (std.json.parseFromSlice(std.json.Value, allocator, gen_bytes, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("eos_token_id")) |gev| {
+                            if (gev == .array) {
+                                var count: usize = 0;
+                                var ids: [4]u32 = .{ 0, 0, 0, 0 };
+                                for (gev.array.items) |item| {
+                                    if (item == .integer and item.integer >= 0 and item.integer <= std.math.maxInt(u32) and count < 4) {
+                                        ids[count] = @intCast(item.integer);
+                                        count += 1;
+                                    }
+                                }
+                                if (count > 0) {
+                                    cfg.stop_token_ids = ids;
+                                    cfg.stop_token_count = count;
+                                }
+                            }
+                        }
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
+        return cfg;
     }
 };
 

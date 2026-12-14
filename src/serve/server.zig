@@ -392,6 +392,8 @@ pub const RefractServer = struct {
     inbox: std.ArrayList(*GenerationJob) = .empty,
     inbox_len_atomic: std.atomic.Value(usize) = .init(0),
     in_flight_gen_requests: std.atomic.Value(usize) = .init(0),
+    pending_accept_handshakes: std.atomic.Value(usize) = .init(0),
+    gen_conns_atomic: std.atomic.Value(usize) = .init(0),
     worker_pending_count: std.atomic.Value(usize) = .init(0),
     next_job_id: u64 = 1,
     next_resp_id: std.atomic.Value(u64) = .init(1),
@@ -645,14 +647,23 @@ pub const RefractServer = struct {
                 stream.close(self.io);
                 break;
             }
-            const nodelay_one: c_int = 1;
+            const opt_one: c_int = 1;
             _ = std.c.setsockopt(
                 stream.socket.handle,
                 std.posix.IPPROTO.TCP,
                 std.posix.TCP.NODELAY,
-                &nodelay_one,
+                &opt_one,
                 @sizeOf(c_int),
             );
+            if (@hasDecl(std.posix.SO, "NOSIGPIPE")) {
+                _ = std.c.setsockopt(
+                    stream.socket.handle,
+                    std.posix.SOL.SOCKET,
+                    std.posix.SO.NOSIGPIPE,
+                    &opt_one,
+                    @sizeOf(c_int),
+                );
+            }
 
             const ctx = self.allocator.create(ConnCtx) catch {
                 stream.close(self.io);
@@ -661,11 +672,13 @@ pub const RefractServer = struct {
             ctx.* = .{ .server = self, .stream = stream };
             self.conn_mutex.lockUncancelable(self.io);
             self.active_conns += 1;
+            _ = self.pending_accept_handshakes.fetchAdd(1, .acq_rel);
             self.conn_mutex.unlock(self.io);
 
             const t = std.Thread.spawn(.{}, handleConnectionThread, .{ctx}) catch {
                 self.conn_mutex.lockUncancelable(self.io);
                 self.active_conns -= 1;
+                _ = self.pending_accept_handshakes.fetchSub(1, .acq_rel);
                 if (self.active_conns == 0) self.conn_cond.broadcast(self.io);
                 self.conn_mutex.unlock(self.io);
                 stream.close(self.io);
@@ -688,7 +701,17 @@ pub const RefractServer = struct {
         const self = ctx.server;
         const stream = ctx.stream;
         self.allocator.destroy(ctx);
+        var handshake_counted = true;
+        var counted_gen_conn = false;
         defer {
+            if (handshake_counted) {
+                _ = self.pending_accept_handshakes.fetchSub(1, .acq_rel);
+                handshake_counted = false;
+            }
+            if (counted_gen_conn) {
+                _ = self.gen_conns_atomic.fetchSub(1, .acq_rel);
+                counted_gen_conn = false;
+            }
             stream.close(self.io);
             self.conn_mutex.lockUncancelable(self.io);
             self.active_conns -= 1;
@@ -720,6 +743,24 @@ pub const RefractServer = struct {
                 },
                 else => break,
             };
+
+            const req_path = std.mem.sliceTo(request.head.target, '?');
+            const is_gen_req = (request.head.method == .POST) and
+                (std.mem.eql(u8, req_path, "/v1/chat/completions") or std.mem.eql(u8, req_path, "/v1/completions"));
+            if (is_gen_req) {
+                if (!counted_gen_conn) {
+                    _ = self.gen_conns_atomic.fetchAdd(1, .acq_rel);
+                    counted_gen_conn = true;
+                }
+                _ = self.in_flight_gen_requests.fetchAdd(1, .acq_rel);
+            }
+            defer if (is_gen_req) {
+                _ = self.in_flight_gen_requests.fetchSub(1, .acq_rel);
+            };
+            if (handshake_counted) {
+                _ = self.pending_accept_handshakes.fetchSub(1, .acq_rel);
+                handshake_counted = false;
+            }
 
             const keep_alive = self.handleHttpRequest(&request, stream, is_loopback) catch false;
             if (!keep_alive) break;
@@ -1625,8 +1666,6 @@ pub const RefractServer = struct {
     }
 
     fn handleCompletions(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
-        _ = self.in_flight_gen_requests.fetchAdd(1, .acq_rel);
-        defer _ = self.in_flight_gen_requests.fetchSub(1, .acq_rel);
         const start_ns = self.monotonicNs();
         const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
             error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
@@ -2326,8 +2365,6 @@ pub const RefractServer = struct {
     };
 
     fn handleChatCompletions(self: *RefractServer, request: *http.Server.Request, stream: Io.net.Stream) bool {
-        _ = self.in_flight_gen_requests.fetchAdd(1, .acq_rel);
-        defer _ = self.in_flight_gen_requests.fetchSub(1, .acq_rel);
         const start_ns = self.monotonicNs();
         const body = self.readRequestBodyBounded(request) catch |err| switch (err) {
             error.PayloadTooLarge => return self.sendErrorJson(request, .payload_too_large, "invalid_request_error", "Request body exceeds maximum size limit"),
@@ -3569,18 +3606,47 @@ pub const RefractServer = struct {
                 self.worker_pending_count.store(pending.items.len, .release);
             }
 
-            // Tiny burst-coalescing window (<= 2 ms) ONLY when >= 2 HTTP generation requests are
-            // actively in flight right now (0.000 ms overhead for single-stream requests!).
+            // Adaptive burst-coalescing window:
+            // - 0.000 ms overhead for single-stream clients and exact prefix-cache hits.
+            // - When a multi-stream burst is active (newly accepted peers, >=2 in-flight/pending
+            //   requests, or multi-connection generation pool on a non-cached prompt), slide a short
+            //   quiet window (1.0-1.2 ms quiet, 10 ms hard cap) so all concurrent prompts pack into
+            //   ONE `prefillBatchSlots` sweep instead of splitting into staggered waves.
             if (!self.stopping.load(.acquire) and pending.items.len >= 1 and pending.items.len < q4_backend.MAX_BATCH_SLOTS) {
-                const target_init = @min(self.in_flight_gen_requests.load(.acquire), q4_backend.MAX_BATCH_SLOTS);
-                if (target_init > pending.items.len) {
-                    const deadline_ns = self.monotonicNs() + 2 * std.time.ns_per_ms;
-                    while (!self.stopping.load(.acquire)) {
-                        const target_now = @min(self.in_flight_gen_requests.load(.acquire), q4_backend.MAX_BATCH_SLOTS);
-                        if (pending.items.len >= target_now) break;
+                const peers_init: usize = @min(
+                    self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                    q4_backend.MAX_BATCH_SLOTS,
+                );
+                const multi_conn_hint = self.gen_conns_atomic.load(.acquire) >= 2 and
+                    (pending.items.len >= 2 or
+                    (pending.items[0].q38p_images.len == 0 and !engine.hasExactPrefixCacheHit(pending.items[0].prompt)));
+                if (peers_init > pending.items.len or pending.items.len >= 2 or multi_conn_hint) {
+                    const start_ns = self.monotonicNs();
+                    const hard_deadline_ns = start_ns + 10 * std.time.ns_per_ms;
+                    var last_activity_ns = start_ns;
+                    var max_seen_peers = peers_init;
+                    while (!self.stopping.load(.acquire) and pending.items.len < q4_backend.MAX_BATCH_SLOTS) {
                         const now_ns = self.monotonicNs();
-                        if (now_ns >= deadline_ns) break;
-                        const rem_ns: i64 = @intCast(@max(@as(i96, 100_000), deadline_ns - now_ns));
+                        if (now_ns >= hard_deadline_ns) break;
+                        const peers_now: usize = @min(
+                            self.in_flight_gen_requests.load(.acquire) + self.pending_accept_handshakes.load(.acquire),
+                            q4_backend.MAX_BATCH_SLOTS,
+                        );
+                        if (peers_now > max_seen_peers) {
+                            max_seen_peers = peers_now;
+                            last_activity_ns = now_ns;
+                        }
+                        const quiet_ns: i96 = if (pending.items.len >= 2 or peers_now >= 2)
+                            1_200_000
+                        else
+                            1_000_000;
+                        const quiet_deadline_ns = last_activity_ns + quiet_ns;
+                        if (pending.items.len >= peers_now and now_ns >= quiet_deadline_ns) break;
+                        const target_deadline_ns = if (pending.items.len < peers_now)
+                            hard_deadline_ns
+                        else
+                            @min(quiet_deadline_ns, hard_deadline_ns);
+                        const rem_ns: i64 = @intCast(@max(@as(i96, 100_000), @min(target_deadline_ns - now_ns, 250_000)));
                         self.worker_cond.waitTimeout(self.io, &self.worker_mutex, .{
                             .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake },
                         }) catch {};
@@ -3593,6 +3659,7 @@ pub const RefractServer = struct {
                             self.inbox.clearRetainingCapacity();
                             self.inbox_len_atomic.store(0, .release);
                             self.worker_pending_count.store(pending.items.len, .release);
+                            last_activity_ns = self.monotonicNs();
                         }
                     }
                 }

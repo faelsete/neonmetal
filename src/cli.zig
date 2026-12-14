@@ -265,6 +265,7 @@ pub const ConvertQwen4Opts = struct {
     source_dir: []const u8,
     out_path: []const u8,
     dflash2_dir: ?[]const u8 = null,
+    include_mtp: ?bool = null,
     moe_hint4l: bool = false,
     include_vision: bool = true,
 };
@@ -1050,6 +1051,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
         var source_dir: ?[]const u8 = null;
         var out_path: ?[]const u8 = null;
         var dflash2_dir: ?[]const u8 = null;
+        var include_mtp: ?bool = null;
         var moe_hint4l: bool = false;
         var include_vision: bool = true;
 
@@ -1064,6 +1066,10 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
                 const df_path = try nextValue(args, &i);
                 if (df_path.len == 0) return error.InvalidArgument;
                 dflash2_dir = df_path;
+            } else if (std.mem.eql(u8, flag, "--no-mtp")) {
+                include_mtp = false;
+            } else if (std.mem.eql(u8, flag, "--include-mtp")) {
+                include_mtp = true;
             } else if (std.mem.eql(u8, flag, "--moe-hint4l")) {
                 moe_hint4l = true;
             } else if (std.mem.eql(u8, flag, "--no-vision")) {
@@ -1076,6 +1082,7 @@ pub fn parseArgs(args: []const []const u8) CliError!Command {
             .source_dir = source_dir orelse return error.MissingArgument,
             .out_path = out_path orelse return error.MissingArgument,
             .dflash2_dir = dflash2_dir,
+            .include_mtp = include_mtp,
             .moe_hint4l = moe_hint4l,
             .include_vision = include_vision,
         } };
@@ -1230,7 +1237,7 @@ pub fn printUsage(out: *Io.Writer) !void {
         \\  refract convert-qwen38 --teacher-dir <hf_dir> --out <path.rfrt> [--draft-dir <hf_dir>] [--no-vision] [--calib-tokens 512] [--coarse-layers 4] [--gptq]
         \\  refract generate-qwen38 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--mode photon|vanilla] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--draft-mode none|mtp|external|suffix|dflash2|cascade] [--draft-model <path>] [--dflash2-dir <dir>] [--draft-k 4] [--max-tokens 64] [--stats]
         \\  refract bench-qwen38 --model <path.rfrt> --tokenizer <tok.json> [--draft-model <path.rfrt>] [--dflash2-dir <dir>] [--recall exact|coarse] [--recall-top-k 32] [--kv-quant i8|q4|f32] [--rope-yarn-factor 1.0] [--niah-bench] [--contexts 128,8192,32768] [--max-tokens 64]
-        \\  refract convert-qwen4 --source <mlx_8bit_dir> --output <path.rfrt> [--dflash2-dir <dir>]
+        \\  refract convert-qwen4 --source <src_dir> --output <path.rfrt> [--dflash2-dir <dir>] [--no-mtp|--include-mtp] [--moe-hint4l] [--no-vision]
         \\  refract generate-qwen4 --model <path.rfrt> --tokenizer <tok.json> (--prompt <text> | --prompt-file <path>) [--image <path>]... [--chat] [--chat-template <path>] [--max-tokens 64] [--max-context 32768] [--kv-quant i8|f32] [--dflash2-dir <dir>] [--draft-mode cascade|none] [--draft-k 7] [--ignore-eos]
         \\
         \\Generate options:
@@ -3091,7 +3098,7 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
     const alloc = std.heap.c_allocator;
     const quant_label: []const u8 = if (opts.moe_hint4l) "hint8_pc+moe_hint4l" else "hint8_pc";
     try out.print(
-        "Converting Qwen4-MoE MLX-8bit directory {s} -> {s} (quant={s}, vision={}, dflash2={s}) ...\n",
+        "Converting Qwen4-MoE directory {s} -> {s} (quant={s}, vision={}, dflash2={s}) ...\n",
         .{ opts.source_dir, opts.out_path, quant_label, opts.include_vision, opts.dflash2_dir orelse "none" },
     );
     try out.flush();
@@ -3107,7 +3114,7 @@ pub fn runConvertQwen4(io: Io, opts: ConvertQwen4Opts, out: *Io.Writer) !void {
         opts.source_dir,
         opts.out_path,
         opts.dflash2_dir,
-        .{ .moe_hint4l = opts.moe_hint4l, .include_vision = opts.include_vision },
+        .{ .moe_hint4l = opts.moe_hint4l, .include_vision = opts.include_vision, .include_mtp = opts.include_mtp },
     );
     try out.print(
         "Done in {d:.2} s: quant={s}, tensors={d} (gpu={d}, host_mmap={d}), gpu={d:.2} GiB, host_mmap={d:.2} GiB, file={d:.2} GiB, ple={}, vision={}, dflash2={} (tensors={d}, {d:.2} MiB)\n",
