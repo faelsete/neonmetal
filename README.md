@@ -76,6 +76,20 @@ Measured on **Apple MacBook Pro M5 (24 GB Unified Memory)** running **Qwen4-35B-
 
 ---
 
+## Hardware Compatibility & Expected Speeds
+
+> **Requirement:** NeonMetal requires **Apple M5+ (Metal 4 NAX / macOS 26+)**. **M1 / M2 / M3 / M4 (Metal 3)** Macs are **not supported** on the Metal 4 NAX path — on M1–M4, use [`llama.cpp`](https://github.com/ggml-org/llama.cpp) or `oMLX`.
+
+| Apple Silicon | Status | Memory / Bandwidth | Configuration & Notes | Speed (`tok/s`) |
+|---|---|---|---|---|
+| **M5 24 GB** *(MacBook Pro)* | **Measured (real)** | 24 GB · 153 GB/s (Metal 4 NAX) | `12.59 GiB` VRAM (`--expert-slots 152`), `~390 MiB` KV @ `256K` (`MFlash-Metal`), cold boot `2.3–4.3s`, `0` swap | **`31–44 tok/s`** (`DFlash-2 K=3`) |
+| **M5 16 GB** | Estimated | 16 GB · 153 GB/s | Viable by lowering `--expert-slots` (e.g., `64–80`); more SSD expert streaming (tight RAM) | `~12–22 tok/s` |
+| **M5 Pro / M5 Max** | Estimated | 32–128 GB · 300–600 GB/s | 100% RAM-resident (`--expert-slots 256`, zero SSD misses) | `~70–140 tok/s` |
+| **M5 Ultra** *(Mac Studio)* | Estimated | 64–512 GB · ~1.2 TB/s | 100% RAM-resident (`--expert-slots 256`, zero SSD misses) | `~180–280+ tok/s` |
+| **M1 / M2 / M3 / M4** | **Not supported** | Metal 3 | Metal 4 NAX path unavailable — use `llama.cpp` or `oMLX` | N/A |
+
+---
+
 ## What Changed vs Upstream (CerebralCoding/refract) — Bottlenecks & Engineering Solutions
 
 | Area / Bottleneck | Upstream `refract` | Problem Identified | NeonMetal Engineering Solution | Measured Result |
